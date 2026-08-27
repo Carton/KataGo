@@ -21,6 +21,7 @@ std::vector<std::string> Setup::getBackendPrefixes() {
   prefixes.push_back("metal");
   prefixes.push_back("opencl");
   prefixes.push_back("rocm");
+  prefixes.push_back("migraphx");
   prefixes.push_back("eigen");
   prefixes.push_back("onnx");
   prefixes.push_back("dummybackend");
