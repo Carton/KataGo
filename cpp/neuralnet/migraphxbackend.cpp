@@ -165,10 +165,11 @@ void NeuralNet::freeComputeContext(ComputeContext* computeContext) {
 
 struct LoadedModel {
   ModelDesc modelDesc;
+  bool scale8Applied;
 
   LoadedModel(const string& fileName, const string& expectedSha256) {
     ModelDesc::loadFromFileMaybeGZipped(fileName, modelDesc, expectedSha256);
-    modelDesc.applyScale8ToReduceActivations();
+    scale8Applied = modelDesc.applyScale8ToReduceActivations();
   }
 
   LoadedModel() = delete;
@@ -380,11 +381,13 @@ struct ComputeHandle {
     // Emit the same ONNX graph the TensorRT backend builds. Weights are baked in as initializers,
     // so the returned bytes are fully self-contained.
     //
-    // This branch's builder takes positional arguments and does not carry scale8Applied; the
-    // compensation for scale8 lives in postProcessParams.outputScaleMultiplier, which the emitter
-    // already reads off the ModelDesc, so nothing is lost by not passing the flag through.
-    OnnxModelBuilder::Result onnxResult = OnnxModelBuilder::build(
-      desc, ctx->nnXLen, ctx->nnYLen, requireExactNNLen, ctx->transformerNHWC, logger);
+    OnnxModelBuilder::BuildParams buildParams;
+    buildParams.nnXLen = ctx->nnXLen;
+    buildParams.nnYLen = ctx->nnYLen;
+    buildParams.requireExactNNLen = requireExactNNLen;
+    buildParams.transformerNHWC = ctx->transformerNHWC;
+    buildParams.scale8Applied = loadedModel->scale8Applied;
+    OnnxModelBuilder::Result onnxResult = OnnxModelBuilder::build(desc, buildParams, logger);
     const string& onnxBytes = onnxResult.serializedModel;
 
     if(!ctx->dumpDebugModelToDir.empty()) {
