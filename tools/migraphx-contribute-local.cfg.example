@@ -1,0 +1,21 @@
+# Local-only contribute configuration for the MIGraphX distributed build.
+# Copy this file to migraphx-contribute-local.cfg and fill in the password.
+# Do not commit the copied file.
+
+serverUrl = http://127.0.0.1:8000/
+username = carton
+password = REPLACE_WITH_LOCAL_SERVER_PASSWORD
+
+# Match the local kata1 test Run and the paused public client workload.
+maxSimultaneousGames = 20
+numNNServerThreadsPerModel = 1
+
+# MIGraphX currently uses the correct NCHW transformer path by default.
+# Keep this false until the MIGraphX NHWC policy-output issue is fixed.
+migraphxUseFP16 = true
+migraphxTransformerNHWC = false
+migraphxProgramCache = true
+migraphxBatchBuckets = true
+
+watchOngoingGameInFile = false
+reportPerformanceEvery = 120
