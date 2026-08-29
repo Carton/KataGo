@@ -40,4 +40,4 @@ echo "  base dir  = $BASE_DIR" >&2
 echo "  server    = http://127.0.0.1:8000/" >&2
 echo "  revision  = 704b24e3d5da96631e0bca585dc16c38aa49b724-migraphx" >&2
 
-exec "$KATAGO_BIN" contribute --config "$CONFIG_FILE" --base-dir "$BASE_DIR" "$@"
+exec "$KATAGO_BIN" contribute -config "$CONFIG_FILE" -base-dir "$BASE_DIR" "$@"
