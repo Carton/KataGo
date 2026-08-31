@@ -29,7 +29,16 @@ MIGRAPHX_TRANSFORMER_NHWC="${MIGRAPHX_TRANSFORMER_NHWC:-true}"
 MIGRAPHX_HOME_DATA_DIR="${MIGRAPHX_HOME_DATA_DIR:-}"
 MIGRAPHX_MLIR_USE_SPECIFIC_OPS="${MIGRAPHX_MLIR_USE_SPECIFIC_OPS:-}"
 BACKENDS="${BACKENDS:-rocm migraphx}"
+# `benchmarknn` reports both the median individual forward time and the aggregate wall time. The
+# median is less sensitive to one-off WSL scheduling or clock-transition stalls, so use it for
+# quick kernel comparisons by default. Set RATE_METRIC=wall for end-to-end throughput instead.
+RATE_METRIC="${RATE_METRIC:-median}"
 RESULT_DIR="${RESULT_DIR:-$REPO_ROOT/benchmark-results/$(date +%Y%m%d-%H%M%S)}"
+
+if [[ "$RATE_METRIC" != median && "$RATE_METRIC" != wall ]]; then
+  echo "RATE_METRIC must be 'median' or 'wall', got: $RATE_METRIC" >&2
+  exit 2
+fi
 
 for required in "$MIGRAPHX_BIN" "$ROCM_RUNNER" "$MODEL_FILE" "$CONFIG_FILE"; do
   if [[ ! -e "$required" ]]; then
@@ -43,7 +52,7 @@ if [[ ! -d "$MIGRAPHX_ROOT/lib" || ! -d "$ROCM_ROOT/lib" ]]; then
 fi
 mkdir -p -- "$RESULT_DIR"
 TABLE="$RESULT_DIR/results.tsv"
-printf 'backend\tbatch\trepeat\tthreads\trate_nn_s\twall_seconds\tusing_fp16\trevision\n' > "$TABLE"
+printf 'backend\tbatch\trepeat\tthreads\trate_nn_s\tmedian_nn_s\twall_nn_s\twall_seconds\tusing_fp16\trevision\n' > "$TABLE"
 
 MODEL_SHA256="$(sha256sum "$MODEL_FILE" | awk '{print $1}')"
 {
@@ -59,6 +68,7 @@ MODEL_SHA256="$(sha256sum "$MODEL_FILE" | awk '{print $1}')"
   echo "migraphx_home_data_dir=$MIGRAPHX_HOME_DATA_DIR"
   echo "migraphx_mlir_use_specific_ops=$MIGRAPHX_MLIR_USE_SPECIFIC_OPS"
   echo "backends=$BACKENDS"
+  echo "rate_metric=$RATE_METRIC"
   echo "started_at=$(date --iso-8601=seconds)"
 } > "$RESULT_DIR/metadata.txt"
 
@@ -94,18 +104,24 @@ run_one() {
       > "$stdout_file" 2> "$stderr_file"
   fi
 
-  local json rate wall fp16 revision
+  local json rate median_rate wall_rate wall fp16 revision
   json="$(tail -n 1 "$stdout_file")"
-  rate="$(sed -n 's/.*"actualWallNNEvalsPerSec":\([^,}]*\).*/\1/p' <<< "$json")"
+  median_rate="$(sed -n 's/.*"sumMedianNNEvalsPerSec":\([^,}]*\).*/\1/p' <<< "$json")"
+  wall_rate="$(sed -n 's/.*"actualWallNNEvalsPerSec":\([^,}]*\).*/\1/p' <<< "$json")"
   wall="$(sed -n 's/.*"actualWallSeconds":\([^,}]*\).*/\1/p' <<< "$json")"
   fp16="$(sed -n 's/.*"usingFP16":\([^,}]*\).*/\1/p' <<< "$json")"
   revision="$(sed -n 's/.*"revision":"\([^"]*\)".*/\1/p' <<< "$json")"
-  if [[ -z "$rate" || -z "$wall" ]]; then
+  if [[ "$RATE_METRIC" == median ]]; then
+    rate="$median_rate"
+  else
+    rate="$wall_rate"
+  fi
+  if [[ -z "$rate" || -z "$median_rate" || -z "$wall_rate" || -z "$wall" ]]; then
     echo "Could not parse benchmark JSON: $stdout_file" >&2
     exit 1
   fi
-  printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
-    "$backend" "$batch" "$repeat" "$NN_THREADS" "$rate" "$wall" "$fp16" "$revision" >> "$TABLE"
+  printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
+    "$backend" "$batch" "$repeat" "$NN_THREADS" "$rate" "$median_rate" "$wall_rate" "$wall" "$fp16" "$revision" >> "$TABLE"
 }
 
 # Interleave backends and batches to reduce thermal/order bias.

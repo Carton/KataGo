@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cstdint>
+#include <cstdlib>
 #include <fstream>
 #include <map>
 #include <mutex>
@@ -89,6 +90,9 @@ struct ComputeContext {
   string homeDataDirOverride;
   bool transformerNHWC;  // ONNX emitter: run transformer blocks channel-last
   string dumpDebugModelToDir;
+  // Environment-controlled MIGraphX settings can change compiler/kernel paths. Keep the relevant
+  // values used for compilation so program-cache keys cannot cross-contaminate policies.
+  string compilerEnvSignature;
   bool useExhaustiveTune;  // MIGraphX exhaustive_tune: slower compile, faster kernels
   bool useProgramCache;    // persist compiled programs to disk (see createComputeContext)
   bool useBatchBuckets;    // compile a ladder of batch sizes instead of only maxBatchSize
@@ -121,6 +125,16 @@ ComputeContext* NeuralNet::createComputeContext(
     NeuralNet::getModelDesc(loadedModel).hasAnyTransformerBlocks();
   context->dumpDebugModelToDir =
     cfg.contains("migraphxDumpDebugModelToDir") ? cfg.getString("migraphxDumpDebugModelToDir") : "";
+  auto getEnv = [](const char* name) {
+    const char* value = std::getenv(name);
+    return value != nullptr ? string(value) : string();
+  };
+  context->compilerEnvSignature =
+    "MIGRAPHX_MLIR_USE_SPECIFIC_OPS=" + getEnv("MIGRAPHX_MLIR_USE_SPECIFIC_OPS") + "\n" +
+    "MIGRAPHX_ENABLE_HIP_GEMM_TUNING=" + getEnv("MIGRAPHX_ENABLE_HIP_GEMM_TUNING") + "\n" +
+    "MIGRAPHX_ENABLE_GEMM_TUNING=" + getEnv("MIGRAPHX_ENABLE_GEMM_TUNING") + "\n" +
+    "MIGRAPHX_ENABLE_CK=" + getEnv("MIGRAPHX_ENABLE_CK") + "\n" +
+    "MIGRAPHX_TUNE_CK=" + getEnv("MIGRAPHX_TUNE_CK");
   // Exhaustive tuning searches more kernel candidates (notably for the trunk convolutions) at
   // compile time. It costs minutes per compile, so it is off unless asked for.
   context->useExhaustiveTune =
@@ -191,7 +205,8 @@ static constexpr int kProgramCacheSalt = 1;
 //   - a hash of the emitted ONNX bytes (weights, board size, layout, scale8, NHWC choice: the
 //     emitter bakes all of these in, so the bytes are the authority)
 //   - the bucket's batch size, since every bucket is a separately compiled shape
-//   - FP16 vs FP32 and exhaustive tuning, both of which change kernel selection
+//   - FP16 vs FP32, exhaustive tuning, and the relevant MIGraphX compiler environment settings,
+//     all of which can change compiler/kernel selection
 //   - the GPU architecture, since a program built for gfx942 is meaningless on gfx1100
 //   - the MIGraphX version, whose serialized format and codegen are not stable across releases
 static string programCachePath(
@@ -200,16 +215,20 @@ static string programCachePath(
   int bucketBatchSize,
   bool willUseFP16,
   bool exhaustiveTune,
+  const string& compilerEnvSignature,
   const string& gcnArchName
 ) {
   char onnxHash[65];
+  char compilerEnvHash[65];
   SHA2::get256(onnxBytes.c_str(), onnxHash);
+  SHA2::get256(compilerEnvSignature.c_str(), compilerEnvHash);
   string key = Global::strprintf(
-    "%s-bs%d-%s-%s-%s-mgx%d%d%d.%s-salt%d",
+    "%s-bs%d-%s-%s-env%s-%s-mgx%d%d%d.%s-salt%d",
     string(onnxHash).substr(0, 32).c_str(),
     bucketBatchSize,
     willUseFP16 ? "fp16" : "fp32",
     exhaustiveTune ? "exh" : "std",
+    string(compilerEnvHash).substr(0, 12).c_str(),
     gcnArchName.c_str(),
     MIGRAPHX_VERSION_MAJOR, MIGRAPHX_VERSION_MINOR, MIGRAPHX_VERSION_PATCH,
     MIGRAPHX_VERSION_TWEAK,
@@ -440,7 +459,8 @@ struct ComputeHandle {
         string cachePath;
         if(!cacheDir.empty()) {
           cachePath = programCachePath(
-            cacheDir, onnxBytes, bucketBatchSize, willUseFP16, ctx->useExhaustiveTune, gcnArchName);
+            cacheDir, onnxBytes, bucketBatchSize, willUseFP16, ctx->useExhaustiveTune,
+            ctx->compilerEnvSignature, gcnArchName);
           if(FileUtils::exists(cachePath)) {
             try {
               migraphx::program cachedProg = migraphx::load(cachePath.c_str());
