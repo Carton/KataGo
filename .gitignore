@@ -78,6 +78,7 @@ cpp/external/nlohmann_json/nlohmann_json
 gtp.cfg
 katago_contribute/
 katago_contribute_migraphx_local/
+katago_contribute_migraphx_rocmlir_cache/
 tools/migraphx-contribute-local.cfg
 benchmark-results/
 tmpsgf/

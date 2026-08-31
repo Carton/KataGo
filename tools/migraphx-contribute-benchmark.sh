@@ -9,7 +9,7 @@ REPO_ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
 COMPARE_ROOT="${KATAGO_COMPARE_ROOT:-/home/carton/devel/projects/katago_1.18.1}"
 
 KATAGO_BIN="${KATAGO_BIN:-$REPO_ROOT/cpp/build-migraphx/katago}"
-MODEL_FILE="${MODEL_FILE:-$COMPARE_ROOT/katago_contribute/kata1/models/kata1-tf3-b11c768-s11001M-d5973M.bin.gz}"
+MODEL_FILE="${MODEL_FILE:-$COMPARE_ROOT/contrib/kata1/models/kata1-tf3-b11c768-s11001M-d5973M.bin.gz}"
 CONFIG_FILE="${CONFIG_FILE:-$REPO_ROOT/cpp/configs/task_example.cfg}"
 MIGRAPHX_ROOT="${KATAGO_MIGRAPHX_ROOT:-/tmp/katago-migraphx-install-legacy}"
 ROCM_ROOT="${KATAGO_ROCM_ROOT:-$COMPARE_ROOT/rocm-gfx1151-7.14.0}"
@@ -20,7 +20,9 @@ POSITIONS="${POSITIONS:-10}"
 BOARD_SIZE="${BOARD_SIZE:-19}"
 GAME_TIME="${GAME_TIME:-5}"
 REFERENCE_NN_EVALS_PER_SEC="${REFERENCE_NN_EVALS_PER_SEC:-308.570446}"
-TRANSFORMER_NHWC="${MIGRAPHX_TRANSFORMER_NHWC:-false}"
+TRANSFORMER_NHWC="${MIGRAPHX_TRANSFORMER_NHWC:-true}"
+MIGRAPHX_HOME_DATA_DIR="${MIGRAPHX_HOME_DATA_DIR:-}"
+MIGRAPHX_MLIR_USE_SPECIFIC_OPS="${MIGRAPHX_MLIR_USE_SPECIFIC_OPS:-}"
 
 for required_file in "$KATAGO_BIN" "$MODEL_FILE" "$CONFIG_FILE"; do
   if [[ ! -e "$required_file" ]]; then
@@ -37,6 +39,12 @@ if [[ ! -d "$MIGRAPHX_ROOT/lib" || ! -d "$ROCM_ROOT/lib" ]]; then
 fi
 
 export LD_LIBRARY_PATH="$MIGRAPHX_ROOT/lib:$MIGRAPHX_ROOT/lib/migraphx/lib:$ROCM_ROOT/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+export MIGRAPHX_MLIR_USE_SPECIFIC_OPS
+
+OVERRIDE_CONFIG="numSearchThreads=$THREADS,requireMaxBoardSize=false,migraphxUseFP16=true,migraphxTransformerNHWC=$TRANSFORMER_NHWC,migraphxProgramCache=true,migraphxBatchBuckets=true"
+if [[ -n "$MIGRAPHX_HOME_DATA_DIR" ]]; then
+  OVERRIDE_CONFIG+=",homeDataDir=$MIGRAPHX_HOME_DATA_DIR"
+fi
 
 if [[ -n "${BENCHMARK_LOG:-}" ]]; then
   LOG_FILE="$BENCHMARK_LOG"
@@ -60,6 +68,8 @@ echo "  board       = ${BOARD_SIZE}x${BOARD_SIZE}"
 echo "  visits      = $VISITS"
 echo "  positions   = $POSITIONS"
 echo "  transformer = $TRANSFORMER_NHWC"
+echo "  mlir ops    = ${MIGRAPHX_MLIR_USE_SPECIFIC_OPS:-default}"
+echo "  home data   = ${MIGRAPHX_HOME_DATA_DIR:-default}"
 echo "  reference   = $REFERENCE_NN_EVALS_PER_SEC nn evals/sec"
 echo
 
@@ -73,7 +83,7 @@ echo
   -time "$GAME_TIME" \
   -no-server-thread-test \
   -no-half-batch-size-test \
-  -override-config "numSearchThreads=$THREADS, requireMaxBoardSize=false, migraphxUseFP16=true, migraphxTransformerNHWC=$TRANSFORMER_NHWC, migraphxProgramCache=true, migraphxBatchBuckets=true" \
+  -override-config "$OVERRIDE_CONFIG" \
   2>&1 | tee "$LOG_FILE"
 
 actual_nnevals="$(tr '\r' '\n' < "$LOG_FILE" | awk '

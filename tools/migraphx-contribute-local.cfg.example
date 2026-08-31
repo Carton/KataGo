@@ -10,10 +10,10 @@ password = REPLACE_WITH_LOCAL_SERVER_PASSWORD
 maxSimultaneousGames = 20
 numNNServerThreadsPerModel = 1
 
-# MIGraphX currently uses the correct NCHW transformer path by default.
-# Keep this false until the MIGraphX NHWC policy-output issue is fixed.
+# MIGraphX safely defaults transformer models to NHWC. It is faster than NCHW
+# after materializing the policy output's folded strides in the backend.
 migraphxUseFP16 = true
-migraphxTransformerNHWC = false
+migraphxTransformerNHWC = true
 migraphxProgramCache = true
 migraphxBatchBuckets = true
 

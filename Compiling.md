@@ -97,7 +97,17 @@ As also mentioned in the instructions below but repeated here for visibility, if
    * **MIGraphX backend (Linux) - additional notes:**
       * The native backend currently supports Linux only. It requires ROCm with MIGraphX development headers and libraries, plus a static protobuf library (`libprotobuf.a`).
       * MIGraphX parses the same ONNX graph emitted for the TensorRT backend and compiles fixed-shape programs for a bucket ladder, so short batches are assigned to a close-fitting bucket rather than always padded to the largest batch.
-      * The backend defaults Transformer trunk execution to NCHW. Do not enable `migraphxTransformerNHWC` unless the model has been checked for correct policy output.
+      * Transformer trunks default to the faster NHWC graph. The backend materializes MIGraphX's
+        folded policy-output strides before decoding, so this preserves the correct policy output.
+      * A ROCm 7.14 MIGraphX 2.16 build can enable rocMLIR when built against a compatible
+        `rocMLIR::rockCompiler`. On gfx1151, the useful transformer policy is
+        `MIGRAPHX_MLIR_USE_SPECIFIC_OPS='attention,~dot,~fused_dot'`: rocMLIR handles attention
+        and convolution while hipBLAS handles dot. Give this codegen mode its own `homeDataDir`,
+        because a serialized `.mxr` cache does not encode that environment setting.
+      * `tools/build-migraphx-rocmlir.sh` reproducibly builds the matching rocMLIR API-5 commit,
+        installs the MLIR-enabled runtime under `/tmp`, and builds both normal and distributed
+        KataGo executables. `tools/run-migraphx-rocmlir-contribute-local.sh` is an opt-in local
+        launcher using that runtime and the gfx1151 policy above.
 
 ### Note on the MIGraphX backend and protobuf
 
