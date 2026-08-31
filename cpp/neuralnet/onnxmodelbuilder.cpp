@@ -1340,9 +1340,9 @@ Result build(
       // ({722,1,38,2} for {N,2,19,19}), and a backend that allocates from lengths() and
       // byte-copies the result reads the policy plane permuted, with nothing raising an error.
       //
-      // A Reshape defeats the fold because it must reinterpret memory order, forcing a
-      // standard-layout buffer. Identity and Add(0) do NOT: both are elementwise, so MIGraphX
-      // keeps the strided view and folds straight through them. Measured, not assumed.
+      // A Reshape makes the required logical output shape explicit. MIGraphX may still preserve
+      // the channel-last physical strides after compilation, so backends must either honor the
+      // returned strides or materialize a contiguous NCHW result before decoding it.
       //
       // Only C>1 AND spatial can be affected: a transpose is observable in the layout only when
       // the tensor has both multiple channels and multiple spatial positions. Value/ScoreValue/

@@ -79,6 +79,7 @@ gtp.cfg
 katago_contribute/
 katago_contribute_migraphx_local/
 tools/migraphx-contribute-local.cfg
+benchmark-results/
 tmpsgf/
 watchgame.txt
 models/

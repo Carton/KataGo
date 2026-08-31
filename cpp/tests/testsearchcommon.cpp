@@ -199,6 +199,11 @@ NNEvaluator* TestSearchCommon::startNNEval(
 ) {
   vector<int> gpuIdxByServerThread = {0};
   int maxBatchSize = 16;
+  {
+    const char* maxBatchEnv = std::getenv("KATAGO_TEST_NN_MAX_BATCH_SIZE");
+    if(maxBatchEnv != NULL && string(maxBatchEnv) != "")
+      maxBatchSize = Global::stringToInt(maxBatchEnv);
+  }
   int nnCacheSizePowerOfTwo = 16;
   int nnMutexPoolSizePowerOfTwo = 12;
   //bool debugSkipNeuralNet = false;
@@ -217,6 +222,12 @@ NNEvaluator* TestSearchCommon::startNNEval(
     const char* nhwcEnv = std::getenv("MIGRAPHX_TRANSFORMER_NHWC");
     if(nhwcEnv != NULL && string(nhwcEnv) != "")
       cfg.overrideKey("migraphxTransformerNHWC", string(nhwcEnv));
+    const char* cacheEnv = std::getenv("MIGRAPHX_PROGRAM_CACHE");
+    if(cacheEnv != NULL && string(cacheEnv) != "")
+      cfg.overrideKey("migraphxProgramCache", string(cacheEnv));
+    const char* bucketsEnv = std::getenv("MIGRAPHX_BATCH_BUCKETS");
+    if(bucketsEnv != NULL && string(bucketsEnv) != "")
+      cfg.overrideKey("migraphxBatchBuckets", string(bucketsEnv));
   }
   int numNNServerThreadsPerModel = 1;
   bool nnRandomize = false;

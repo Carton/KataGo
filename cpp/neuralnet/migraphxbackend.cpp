@@ -112,27 +112,12 @@ ComputeContext* NeuralNet::createComputeContext(
   context->nnYLen = nnYLen;
   context->useFP16Mode = useFP16Mode;
   context->homeDataDirOverride = homeDataDirOverride;
-  // Mirrors the TensorRT backend's trtTransformerNHWC, but defaults to FALSE here, unlike
-  // TensorRT which defaults it to true.
-  //
-  // The channel-last trunk produces wrong POLICY output under MIGraphX on transformer models
-  // while the value heads stay correct. Measured against the OpenCL backend over KataGo's own
-  // runnnonmanyposestest (254 positions), FP32:
-  //
-  //   model                            NHWC=true          NHWC=false
-  //   b7c96h3tfrs-test5-cnorm          policySqErr 136.1  policySqErr 6.0e-10
-  //   b7c96h6kv3qk32v16tflrs-fson-bnh  policySqErr 125.4  policySqErr 1.4e-10
-  //
-  // Every board position on every test position is affected, with the logits collapsing toward
-  // a near-flat distribution, so this is a wrong computation rather than a layout permutation.
-  // Root cause is still open (it is either MIGraphX's lowering of an op the channel-last path
-  // emits, or an emitter assumption that only holds for TensorRT); until that is resolved the
-  // safe default is the NCHW trunk, which is correct on every model tested.
-  //
-  // Convnets never take this path at all: the emitter only goes channel-last when the model
-  // actually has transformer blocks.
+  // Mirrors the TensorRT backend's trtTransformerNHWC and defaults to true. MIGraphX folds the
+  // final NCHW conversion into OutputPolicy's physical strides; getOutput explicitly materializes
+  // that strided result before decoding it, so the faster channel-last transformer trunk is safe.
+  // Convnets ignore this setting because the emitter only takes this path for transformer blocks.
   context->transformerNHWC =
-    (cfg.contains("migraphxTransformerNHWC") ? cfg.getBool("migraphxTransformerNHWC") : false) &&
+    (cfg.contains("migraphxTransformerNHWC") ? cfg.getBool("migraphxTransformerNHWC") : true) &&
     NeuralNet::getModelDesc(loadedModel).hasAnyTransformerBlocks();
   context->dumpDebugModelToDir =
     cfg.contains("migraphxDumpDebugModelToDir") ? cfg.getString("migraphxDumpDebugModelToDir") : "";
@@ -282,6 +267,8 @@ struct ComputeHandle {
     int batchSize;
     migraphx::program prog;
     migraphx::program_parameters params;
+    bool policyOutputIsStrided = false;
+    vector<size_t> policyOutputStrides;
   };
   vector<Bucket> buckets;
 
@@ -347,8 +334,20 @@ struct ComputeHandle {
     if(useBuckets) {
       static const int kKnee = 64;   // geometric below, linear above
       static const int kStep = 32;   // linear step; coarse to bound the program count
-      for(int b = std::min(maxBatchSize, kKnee); b >= 8; b /= 2)
+      for(int b = 8; b <= std::min(maxBatchSize, kKnee); b *= 2)
         sizes.push_back(b);
+      // Small self-play clients commonly cap concurrency around 20 and produce batches clustered
+      // near 10-12. Without this rung, batch 9-12 pads to 16. Restrict it to small caps so large
+      // training configurations do not pay for another full model copy they are unlikely to use.
+      if(maxBatchSize > 12 && maxBatchSize <= 32)
+        sizes.push_back(12);
+      // At these small caps, using 8 as the floor makes FP16 kernel selection differ enough from
+      // the max shape to exceed KataGo's batching-consistency tolerance on ownership. A floor at
+      // half the cap remains efficient for short batches while keeping cross-shape drift bounded.
+      if(maxBatchSize > 16 && maxBatchSize <= 32) {
+        sizes.erase(std::remove(sizes.begin(), sizes.end(), 8), sizes.end());
+        sizes.push_back(maxBatchSize / 2);
+      }
       for(int b = kKnee + kStep; b < maxBatchSize; b += kStep)
         sizes.push_back(b);
     }
@@ -373,7 +372,6 @@ struct ComputeHandle {
     maxBatchSize = maxBatchSz;
     modelVersion = loadedModel->modelDesc.modelVersion;
     hasInputMeta = loadedModel->modelDesc.numInputMetaChannels > 0;
-
     HIP_ERR("ComputeHandle", hipStreamCreate(&stream));
 
     const ModelDesc& desc = loadedModel->modelDesc;
@@ -527,7 +525,10 @@ struct ComputeHandle {
       buffers[name] = devPtr;
       bufferBytes[name] = bytes;
 
-      // Reject any parameter the compiler decided to hand us non-contiguously.
+      // Reject any parameter the compiler decided to hand us non-contiguously, except for the
+      // policy output. MIGraphX legitimately folds the transformer trunk's NCHW conversion into
+      // that output's strides. We preserve those strides and materialize NCHW on the host after
+      // D2H; all other parameters still need to be contiguous for the direct-copy path below.
       //
       // MIGraphX may fold a Transpose into a parameter's STRIDES rather than materialising it.
       // That happens with the transformer NHWC path: the emitter's trailing tonchw Transpose is
@@ -549,20 +550,22 @@ struct ComputeHandle {
             expected *= lens[i];
           }
           if(!contiguous) {
-            string got, want;
-            size_t e = 1;
-            vector<size_t> exp(lens.size(), 1);
-            for(size_t i = lens.size(); i-- > 0;) { exp[i] = e; e *= lens[i]; }
-            for(size_t i = 0; i < lens.size(); i++) {
-              got += (i ? "," : "") + Global::uint64ToString((uint64_t)strides[i]);
-              want += (i ? "," : "") + Global::uint64ToString((uint64_t)exp[i]);
+            if(name != "main:#output_1" || lens.size() != 4) {
+              string got, want;
+              size_t e = 1;
+              vector<size_t> exp(lens.size(), 1);
+              for(size_t i = lens.size(); i-- > 0;) { exp[i] = e; e *= lens[i]; }
+              for(size_t i = 0; i < lens.size(); i++) {
+                got += (i ? "," : "") + Global::uint64ToString((uint64_t)strides[i]);
+                want += (i ? "," : "") + Global::uint64ToString((uint64_t)exp[i]);
+              }
+              throw StringError(
+                "MIGraphX backend: parameter " + name + " is not contiguous (strides {" + got +
+                "}, contiguous would be {" + want + "}). MIGraphX folded a layout change into this "
+                "buffer instead of materialising it, so a plain byte copy would silently permute the "
+                "data. Emit a Reshape on this output so the compiler cannot fold the layout change "
+                "into its strides, or de-permute in getOutput using the strides above.");
             }
-            throw StringError(
-              "MIGraphX backend: parameter " + name + " is not contiguous (strides {" + got +
-              "}, contiguous would be {" + want + "}). MIGraphX folded a layout change into this "
-              "buffer instead of materialising it, so a plain byte copy would silently permute the "
-              "data. Emit a Reshape on this output so the compiler cannot fold the layout change "
-              "into its strides, or de-permute in getOutput using the strides above.");
           }
         }
       }
@@ -613,6 +616,23 @@ struct ComputeHandle {
           string ownName = name + "#bucket" + Global::uint64ToString((uint64_t)bi);
           buffers[ownName] = devPtr;
           bufferBytes[ownName] = s.bytes();
+        }
+        if(name == "main:#output_1") {
+          vector<size_t> lens = s.lengths();
+          vector<size_t> strides = s.strides();
+          size_t expected = 1;
+          bool contiguous = true;
+          for(size_t i = lens.size(); i-- > 0;) {
+            if(lens[i] != 1 && strides[i] != expected)
+              contiguous = false;
+            expected *= lens[i];
+          }
+          if(!contiguous) {
+            if(lens.size() != 4)
+              throw StringError("MIGraphX backend: strided OutputPolicy is not rank 4");
+            bucket.policyOutputIsStrided = true;
+            bucket.policyOutputStrides = std::move(strides);
+          }
         }
         bucket.params.add(name.c_str(), migraphx::argument(s, devPtr));
       }
@@ -837,6 +857,7 @@ struct InputBuffers {
   float* metaInputs;
   float* policyPassResults;
   float* policyResults;
+  float* policyResultsStrided;
   float* valueResults;
   float* scoreValueResults;
   float* ownershipResults;
@@ -905,6 +926,7 @@ struct InputBuffers {
     allocHost(&metaInputs, inputMetaBufferBytes);
     allocHost(&policyPassResults, policyPassResultBufferBytes);
     allocHost(&policyResults, policyResultBufferBytes);
+    allocHost(&policyResultsStrided, policyResultBufferBytes);
     allocHost(&valueResults, valueResultBufferBytes);
     allocHost(&scoreValueResults, scoreValueResultBufferBytes);
     allocHost(&ownershipResults, ownershipResultBufferBytes);
@@ -912,7 +934,8 @@ struct InputBuffers {
 
   ~InputBuffers() {
     for(float* p: {maskInputs, spatialInputs, globalInputs, metaInputs, policyPassResults,
-                   policyResults, valueResults, scoreValueResults, ownershipResults}) {
+                   policyResults, policyResultsStrided, valueResults, scoreValueResults,
+                   ownershipResults}) {
       if(p != nullptr)
         (void)hipHostFree(p);
     }
@@ -1066,7 +1089,8 @@ void NeuralNet::getOutput(
   HIP_ERR(
     "getOutput",
     hipMemcpyAsync(
-      inputBuffers->policyResults, gpuHandle->getBuffer("OutputPolicy"),
+      bucket.policyOutputIsStrided ? inputBuffers->policyResultsStrided : inputBuffers->policyResults,
+      gpuHandle->getBuffer("OutputPolicy"),
       inputBuffers->singlePolicyResultBytes * batchSize, hipMemcpyDeviceToHost, stream));
   HIP_ERR(
     "getOutput",
@@ -1086,6 +1110,24 @@ void NeuralNet::getOutput(
 
   // One sync per eval, after all the D2H copies are queued, rather than an implicit sync per copy.
   HIP_ERR("getOutput", hipStreamSynchronize(stream));
+
+  if(bucket.policyOutputIsStrided) {
+    const size_t area = (size_t)nnXLen * nnYLen;
+    const size_t channels = inputBuffers->singlePolicyResultElts / area;
+    const vector<size_t>& s = bucket.policyOutputStrides;
+    testAssert(s.size() == 4);
+    for(int n = 0; n < batchSize; n++) {
+      for(size_t c = 0; c < channels; c++) {
+        for(int y = 0; y < nnYLen; y++) {
+          for(int x = 0; x < nnXLen; x++) {
+            const size_t src = (size_t)n * s[0] + c * s[1] + (size_t)y * s[2] + (size_t)x * s[3];
+            const size_t dst = ((size_t)n * channels + c) * area + (size_t)y * nnXLen + x;
+            inputBuffers->policyResults[dst] = inputBuffers->policyResultsStrided[src];
+          }
+        }
+      }
+    }
+  }
 
   assert(outputs.size() == batchSize);
 

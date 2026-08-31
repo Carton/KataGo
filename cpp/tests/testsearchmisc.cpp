@@ -300,13 +300,23 @@ void Tests::runNNBatchingTest(const string& modelFile, bool inputsNHWC, bool use
     // cout << "V " << valueResults[i]-valueResultsSingleThreaded[i] << endl;
     // cout << "S " << scoreResults[i]-scoreResultsSingleThreaded[i] << endl;
     // cout << "O " << ownershipResults[i]-ownershipResultsSingleThreaded[i] << endl;
-    testAssert(std::fabs(policyResults[i]-policyResultsSingleThreaded[i]) < 0.008);
-    testAssert(std::fabs(valueResults[i]-valueResultsSingleThreaded[i]) < 0.015);
-    testAssert(std::fabs(scoreResults[i]-scoreResultsSingleThreaded[i]) < 0.15);
-    testAssert(std::fabs(ownershipResults[i]-ownershipResultsSingleThreaded[i]) < 0.1);
+    double policyDiff = std::fabs(policyResults[i]-policyResultsSingleThreaded[i]);
+    double valueDiff = std::fabs(valueResults[i]-valueResultsSingleThreaded[i]);
+    double scoreDiff = std::fabs(scoreResults[i]-scoreResultsSingleThreaded[i]);
+    double ownershipDiff = std::fabs(ownershipResults[i]-ownershipResultsSingleThreaded[i]);
+    if(policyDiff >= 0.008 || valueDiff >= 0.015 || scoreDiff >= 0.15 || ownershipDiff >= 0.1) {
+      cout << "Batching mismatch at item " << i
+           << ": policy " << policyDiff
+           << " value " << valueDiff
+           << " score " << scoreDiff
+           << " ownership " << ownershipDiff << endl;
+    }
+    testAssert(policyDiff < 0.008);
+    testAssert(valueDiff < 0.015);
+    testAssert(scoreDiff < 0.15);
+    testAssert(ownershipDiff < 0.1);
   }
 
   delete nnEval;
   cout << "Done" << endl;
 }
-
