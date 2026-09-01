@@ -30,8 +30,8 @@ namespace Setup {
   // size, since the right answer differs between GPU backends, fixed-shape backends and CPU
   // backends.
   // A user-specified nnMaxBatchSize wins over the concurrency-based kinds, except where setupFor
-  // forces the caller's value (benchmarks sweeping thread counts, and distributed). It never
-  // applies under EXPLICIT_SIZE, nor for CpuLocal backends, which ignore it entirely.
+  // forces the caller's value (benchmarks sweeping thread counts). It never applies under
+  // EXPLICIT_SIZE, nor for CpuLocal backends, which ignore it entirely.
   struct MaxBatchSizeRequest {
     enum Kind {
       // Size it for expectedConcurrentEvals, with room to spare: this is a search whose threads all

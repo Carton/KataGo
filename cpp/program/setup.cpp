@@ -332,7 +332,7 @@ vector<NNEvaluator*> Setup::initializeNNEvaluators(
       }
 
       const bool forceRequest =
-        setupFor == SETUP_FOR_BENCHMARK || setupFor == SETUP_FOR_BENCHMARKNN || setupFor == SETUP_FOR_DISTRIBUTED;
+        setupFor == SETUP_FOR_BENCHMARK || setupFor == SETUP_FOR_BENCHMARKNN;
       nnMaxBatchSize =
         (!forceRequest && cfg.contains("nnMaxBatchSize")) ? cfg.getInt("nnMaxBatchSize", 1, 65536) :
         derived;
