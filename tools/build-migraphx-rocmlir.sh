@@ -87,6 +87,10 @@ fi
 if ! grep -q 'function(rocm_add_version_resource)' "$MIGRAPHX_SRC/CMakeLists.txt"; then
   git -C "$MIGRAPHX_SRC" apply "$REPO_ROOT/tools/patches/migraphx-rocm-7.14-linux-rocm-cmake.patch"
 fi
+FP32_ATTN_PATCH="$REPO_ROOT/tools/patches/migraphx-gfx11-fp32-attention-fallback.patch"
+if ! git -C "$MIGRAPHX_SRC" apply --reverse --check "$FP32_ATTN_PATCH" >/dev/null 2>&1; then
+  git -C "$MIGRAPHX_SRC" apply "$FP32_ATTN_PATCH"
+fi
 
 cmake -S "$MIGRAPHX_SRC" -B "$MIGRAPHX_BUILD" -G Ninja \
   -DCMAKE_BUILD_TYPE=Release \
@@ -103,7 +107,7 @@ cmake -S "$MIGRAPHX_SRC" -B "$MIGRAPHX_BUILD" -G Ninja \
   -DMIGRAPHX_ENABLE_MLIR=ON \
   -DMIGRAPHX_USE_COMPOSABLEKERNEL=OFF \
   -DMIGRAPHX_USE_AMDMLSS=OFF
-cmake --build "$MIGRAPHX_BUILD" --target migraphx_c migraphx-driver -j "$JOBS"
+cmake --build "$MIGRAPHX_BUILD" --target migraphx_c migraphx_gpu migraphx-driver -j "$JOBS"
 cmake --install "$MIGRAPHX_BUILD" --component runtime
 cmake --install "$MIGRAPHX_BUILD" --component devel
 

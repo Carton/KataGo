@@ -894,3 +894,19 @@ MIGraphX 端到端均值领先约 15.2%，与 raw batch10 的 15.1% 优势一致
 1. 在本地 `katago-server` 的 revision whitelist 加入本次干净提交后，用上述 fixed batch=10 配置跑真实 contribute，至少观察数分钟稳定窗口；不要自动连接服务器。
 2. 若真实 contribute 也稳定领先，再决定是否把这一配置作为长期默认并提交相关脚本改动。
 3. 后续 profiler 优先看 batch10 内部剩余约 500 kernel/forward 的 fusion 机会；当前已经超过 ROCm，任何进一步优化都必须保留完整 FP16 correctness gate。
+
+## 原生 distributed 启动修复（2026-09-02）
+
+真实 contribute 还会创建一个 FP32 evaluator 校验主 FP16 evaluator。gfx1151 上原来的
+`MIGRAPHX_MLIR_USE_SPECIFIC_OPS=attention,~dot,~fused_dot` 会把 FP32 attention 也送入
+rocMLIR，但 rocMLIR 对该 shape 明确返回 `No solutions provided ... -t f32`，因此主 FP16
+batch=10 已加载成功后，第二个 evaluator 会以泛化的 `Failed to call function` 退出。
+
+`tools/patches/migraphx-gfx11-fp32-attention-fallback.patch` 把限制放在 attention group
+创建之前：gfx11 只对 FP16 建 rocMLIR attention group，FP32 保留原组件图并走 MIGraphX
+普通 GPU lowering。这样同一进程仍可让主 FP16 使用 fused attention，而 FP32 校验器无需
+修改进程级环境变量。验证结果：
+
+- FP32 batch=1 与 batch=10 均完成编译和 forward；batch=10 为 35.21 nn eval/s，足够启动校验。
+- FP16 batch=10 仍加载原 fused 程序，回归为 415.88 nn eval/s。
+- rocMLIR 构建脚本会自动应用该 patch，并显式构建包含此 pass 的 `migraphx_gpu` target。
