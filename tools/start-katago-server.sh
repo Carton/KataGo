@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-SERVER_ROOT="${KATAGO_SERVER_ROOT:-/home/carton/devel/projects/katago-server}"
+REPO_ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
+SERVER_ROOT="${KATAGO_SERVER_ROOT:-$REPO_ROOT/../katago-server}"
 COMPOSE_FILE="${KATAGO_SERVER_COMPOSE_FILE:-$SERVER_ROOT/local.yml}"
 
 if [[ ! -f "$COMPOSE_FILE" ]]; then
