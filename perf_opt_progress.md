@@ -862,6 +862,10 @@ MIGRAPHX_MLIR_USE_SPECIFIC_OPS='attention,~dot,~fused_dot'
 
 该配置只加载 batch 10 一个静态程序。20 个搜索线程能够稳定聚合到接近满 batch，而不是在 maxBatch=20 下产生大量 singleton；三次的 avgBatchSize 均约 9.79。
 
+distributed contribute 现已真正接受 `nnMaxBatchSize` 配置，不再在 `SETUP_FOR_DISTRIBUTED` 下忽略它。MIGraphX 在 `migraphxBatchBuckets=false` 时也会报告 fixed-shape policy：若没有显式配置 cap，20 个并发游戏 / 单 GPU 会由通用的每设备双批次公式自动推导为 batch 10；显式配置仍优先。因此本地模板中的 `nnMaxBatchSize=10` 既是可见的保护上限，也是当前 gfx1151 实测的最优静态形状。
+
+修改后的普通版和 distributed 版均已成功构建，基础 `runtests` 全部通过。另用不含 `nnMaxBatchSize` 的配置做了 20 threads / 1 position 短 GPU smoke，日志只加载 `batch size 10`，验证 fixed-shape 自动推导路径生效；该 smoke 未连接 contribution server。contribute 加载模型时也会显式记录最终 evaluator max batch，便于后续本地服务实测核对 cap。
+
 相同 fixed batch cap=10 公平对照（20 threads / 1000 visits / 10 positions）：
 
 | backend | 三次 nn eval/s | 均值 |
@@ -887,6 +891,6 @@ MIGraphX 端到端均值领先约 15.2%，与 raw batch10 的 15.1% 优势一致
 
 ## 下一步
 
-1. 在用户明确允许后，用上述 fixed batch=10 配置跑真实 contribute，至少观察数分钟稳定窗口；不要自动连接服务器。
+1. 在本地 `katago-server` 的 revision whitelist 加入本次干净提交后，用上述 fixed batch=10 配置跑真实 contribute，至少观察数分钟稳定窗口；不要自动连接服务器。
 2. 若真实 contribute 也稳定领先，再决定是否把这一配置作为长期默认并提交相关脚本改动。
 3. 后续 profiler 优先看 batch10 内部剩余约 500 kernel/forward 的 fusion 机会；当前已经超过 ROCm，任何进一步优化都必须保留完整 FP16 correctness gate。

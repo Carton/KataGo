@@ -824,10 +824,13 @@ std::string NeuralNet::getRuntimeBackendDetail(ConfigParser& cfg) {
 }
 
 NeuralNet::BatchPolicy NeuralNet::getBatchPolicy(ConfigParser& cfg) {
-  (void)cfg;
-  // The backend compiles a bucket ladder and selects the smallest compiled shape that fits each
-  // actual batch, so it can accept dynamic batch sizes without recompiling during inference.
-  return NeuralNet::BatchPolicy::Dynamic;
+  const bool useBatchBuckets =
+    cfg.contains("migraphxBatchBuckets") ? cfg.getBool("migraphxBatchBuckets") : true;
+  // With buckets enabled, the backend selects the smallest compiled shape that fits each actual
+  // batch and therefore presents a dynamic-batch interface. With buckets disabled, every request
+  // is padded to one compiled shape, so callers should use the fixed-shape sizing policy instead
+  // of assuming that a larger maximum batch is free.
+  return useBatchBuckets ? NeuralNet::BatchPolicy::Dynamic : NeuralNet::BatchPolicy::FixedShape;
 }
 
 int NeuralNet::getNumEffectiveDevices(ConfigParser& cfg, const std::vector<int>& gpuIdxByServerThread) {

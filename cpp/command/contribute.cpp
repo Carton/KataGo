@@ -921,6 +921,7 @@ int MainCmds::contribute(const vector<string>& args) {
       );
       testAssert(!nnEval->isNeuralNetLess() || modelFile == "/dev/null");
       logger.write("Loaded latest neural net " + modelName + " from: " + modelFile);
+      logger.write("Neural net evaluator max batch size = " + Global::intToString(nnEval->getMaxBatchSize()));
     }
 
     if(!nnEval->isNeuralNetLess()) {
@@ -1512,4 +1513,3 @@ int MainCmds::contribute(const vector<string>& args) {
 
 #endif //CACHE_TENSORRT_PLAN
 #endif //BUILD_DISTRIBUTED
-
