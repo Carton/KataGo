@@ -208,7 +208,12 @@ NNEvaluator* TestSearchCommon::startNNEval(
   int nnMutexPoolSizePowerOfTwo = 12;
   //bool debugSkipNeuralNet = false;
   const string& modelName = modelFile;
-  const string homeDataDirOverride = "";
+  string homeDataDirOverride = "";
+  {
+    const char* homeDataEnv = std::getenv("KATAGO_TEST_HOME_DATA_DIR");
+    if(homeDataEnv != NULL && string(homeDataEnv) != "")
+      homeDataDirOverride = string(homeDataEnv);
+  }
   ConfigParser cfg;
   //NHWC layout is no longer a generic NNEvaluator option; only the CUDA backend reads it (off cfg).
   //Route the test's useNHWC param into a cudaUseNHWC override so it still drives the CUDA layout.

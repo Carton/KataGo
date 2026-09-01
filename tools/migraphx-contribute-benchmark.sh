@@ -6,12 +6,12 @@ set -euo pipefail
 # 20 concurrent games, the current b11 transformer model, FP16, and a 19x19 board.
 
 REPO_ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
-COMPARE_ROOT="${KATAGO_COMPARE_ROOT:-/home/carton/devel/projects/katago_1.18.1}"
+COMPARE_ROOT="${KATAGO_COMPARE_ROOT:-$REPO_ROOT/../katago_1.18.1}"
 
-KATAGO_BIN="${KATAGO_BIN:-$REPO_ROOT/cpp/build-migraphx/katago}"
+KATAGO_BIN="${KATAGO_BIN:-$REPO_ROOT/cpp/build-migraphx-native/katago}"
 MODEL_FILE="${MODEL_FILE:-$COMPARE_ROOT/contrib/kata1/models/kata1-tf3-b11c768-s11001M-d5973M.bin.gz}"
 CONFIG_FILE="${CONFIG_FILE:-$REPO_ROOT/cpp/configs/task_example.cfg}"
-MIGRAPHX_ROOT="${KATAGO_MIGRAPHX_ROOT:-/tmp/katago-migraphx-install-legacy}"
+MIGRAPHX_ROOT="${KATAGO_MIGRAPHX_ROOT:-/home/user/tmp/katago-migraphx-install-mlir}"
 ROCM_ROOT="${KATAGO_ROCM_ROOT:-$COMPARE_ROOT/rocm-gfx1151-7.14.0}"
 
 THREADS="${THREADS:-20}"
@@ -19,8 +19,10 @@ VISITS="${VISITS:-1000}"
 POSITIONS="${POSITIONS:-10}"
 BOARD_SIZE="${BOARD_SIZE:-19}"
 GAME_TIME="${GAME_TIME:-5}"
-REFERENCE_NN_EVALS_PER_SEC="${REFERENCE_NN_EVALS_PER_SEC:-308.570446}"
+NN_MAX_BATCH_SIZE="${NN_MAX_BATCH_SIZE:-10}"
+REFERENCE_NN_EVALS_PER_SEC="${REFERENCE_NN_EVALS_PER_SEC:-346.29}"
 TRANSFORMER_NHWC="${MIGRAPHX_TRANSFORMER_NHWC:-true}"
+MIGRAPHX_BATCH_BUCKETS="${MIGRAPHX_BATCH_BUCKETS:-false}"
 MIGRAPHX_HOME_DATA_DIR="${MIGRAPHX_HOME_DATA_DIR:-}"
 MIGRAPHX_MLIR_USE_SPECIFIC_OPS="${MIGRAPHX_MLIR_USE_SPECIFIC_OPS:-}"
 
@@ -41,7 +43,7 @@ fi
 export LD_LIBRARY_PATH="$MIGRAPHX_ROOT/lib:$MIGRAPHX_ROOT/lib/migraphx/lib:$ROCM_ROOT/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 export MIGRAPHX_MLIR_USE_SPECIFIC_OPS
 
-OVERRIDE_CONFIG="numSearchThreads=$THREADS,requireMaxBoardSize=false,migraphxUseFP16=true,migraphxTransformerNHWC=$TRANSFORMER_NHWC,migraphxProgramCache=true,migraphxBatchBuckets=true"
+OVERRIDE_CONFIG="numSearchThreads=$THREADS,nnMaxBatchSize=$NN_MAX_BATCH_SIZE,requireMaxBoardSize=false,migraphxUseFP16=true,migraphxTransformerNHWC=$TRANSFORMER_NHWC,migraphxProgramCache=true,migraphxBatchBuckets=$MIGRAPHX_BATCH_BUCKETS"
 if [[ -n "$MIGRAPHX_HOME_DATA_DIR" ]]; then
   OVERRIDE_CONFIG+=",homeDataDir=$MIGRAPHX_HOME_DATA_DIR"
 fi
@@ -67,6 +69,8 @@ echo "  threads     = $THREADS"
 echo "  board       = ${BOARD_SIZE}x${BOARD_SIZE}"
 echo "  visits      = $VISITS"
 echo "  positions   = $POSITIONS"
+echo "  max batch   = $NN_MAX_BATCH_SIZE"
+echo "  buckets     = $MIGRAPHX_BATCH_BUCKETS"
 echo "  transformer = $TRANSFORMER_NHWC"
 echo "  mlir ops    = ${MIGRAPHX_MLIR_USE_SPECIFIC_OPS:-default}"
 echo "  home data   = ${MIGRAPHX_HOME_DATA_DIR:-default}"
@@ -78,6 +82,7 @@ echo
   -model "$MODEL_FILE" \
   -threads "$THREADS" \
   -visits "$VISITS" \
+  -fixed-batch-size "$NN_MAX_BATCH_SIZE" \
   -numpositions "$POSITIONS" \
   -boardsize "$BOARD_SIZE" \
   -time "$GAME_TIME" \

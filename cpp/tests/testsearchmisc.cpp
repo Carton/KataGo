@@ -234,6 +234,7 @@ void Tests::runNNBatchingTest(const string& modelFile, bool inputsNHWC, bool use
   vector<double> valueResults(items.size());
   vector<double> scoreResults(items.size());
   vector<double> ownershipResults(items.size());
+  vector<vector<float>> ownershipMaps(items.size(), vector<float>(nnXLen * nnYLen));
 
   auto runEvals = [&](int threadIdx) {
     Rand rand("runNNBatchingTest" + Global::intToString(threadIdx));
@@ -267,6 +268,7 @@ void Tests::runNNBatchingTest(const string& modelFile, bool inputsNHWC, bool use
           int pos = NNPos::xyToPos(x,y,nnXLen);
           double ownership = nnOutput.whiteOwnerMap[pos];
           double policy = nnOutput.policyProbs[pos];
+          ownershipMaps[i][pos] = (float)ownership;
           ownershipResults[i] += std::fabs(ownership);
           if(policy >= 0 && policy > maxPolicy)
             maxPolicy = policy;
@@ -283,6 +285,7 @@ void Tests::runNNBatchingTest(const string& modelFile, bool inputsNHWC, bool use
   vector<double> valueResultsSingleThreaded = valueResults;
   vector<double> scoreResultsSingleThreaded = scoreResults;
   vector<double> ownershipResultsSingleThreaded = ownershipResults;
+  vector<vector<float>> ownershipMapsSingleThreaded = ownershipMaps;
   std::fill(policyResults.begin(), policyResults.end(), 0.0);
   std::fill(valueResults.begin(), valueResults.end(), 0.0);
   std::fill(scoreResults.begin(), scoreResults.end(), 0.0);
@@ -295,6 +298,18 @@ void Tests::runNNBatchingTest(const string& modelFile, bool inputsNHWC, bool use
   for(int threadIdx = 0; threadIdx<numThreads; threadIdx++)
     testThreads[threadIdx].join();
 
+  size_t policyMismatchCount = 0;
+  size_t valueMismatchCount = 0;
+  size_t scoreMismatchCount = 0;
+  size_t ownershipMismatchCount = 0;
+  size_t mismatchPrintCount = 0;
+  double maxPolicyDiffSeen = 0.0;
+  double maxValueDiffSeen = 0.0;
+  double maxScoreDiffSeen = 0.0;
+  double maxOwnershipAggregateDiffSeen = 0.0;
+  double maxOwnershipPointDiffSeen = 0.0;
+  double sumOwnershipPointDiff = 0.0;
+  size_t ownershipPointCount = 0;
   for(size_t i = 0; i<items.size(); i++) {
     // cout << "P " << policyResults[i]-policyResultsSingleThreaded[i] << endl;
     // cout << "V " << valueResults[i]-valueResultsSingleThreaded[i] << endl;
@@ -304,18 +319,61 @@ void Tests::runNNBatchingTest(const string& modelFile, bool inputsNHWC, bool use
     double valueDiff = std::fabs(valueResults[i]-valueResultsSingleThreaded[i]);
     double scoreDiff = std::fabs(scoreResults[i]-scoreResultsSingleThreaded[i]);
     double ownershipDiff = std::fabs(ownershipResults[i]-ownershipResultsSingleThreaded[i]);
-    if(policyDiff >= 0.008 || valueDiff >= 0.015 || scoreDiff >= 0.15 || ownershipDiff >= 0.1) {
+    maxPolicyDiffSeen = std::max(maxPolicyDiffSeen,policyDiff);
+    maxValueDiffSeen = std::max(maxValueDiffSeen,valueDiff);
+    maxScoreDiffSeen = std::max(maxScoreDiffSeen,scoreDiff);
+    maxOwnershipAggregateDiffSeen = std::max(maxOwnershipAggregateDiffSeen,ownershipDiff);
+    double maxOwnershipPointDiff = 0.0;
+    double sumItemOwnershipPointDiff = 0.0;
+    const Board& board = items[i].board;
+    for(int y = 0; y<board.y_size; y++) {
+      for(int x = 0; x<board.x_size; x++) {
+        int pos = NNPos::xyToPos(x,y,nnXLen);
+        double pointDiff = std::fabs(ownershipMaps[i][pos] - ownershipMapsSingleThreaded[i][pos]);
+        maxOwnershipPointDiff = std::max(maxOwnershipPointDiff,pointDiff);
+        maxOwnershipPointDiffSeen = std::max(maxOwnershipPointDiffSeen,pointDiff);
+        sumItemOwnershipPointDiff += pointDiff;
+        sumOwnershipPointDiff += pointDiff;
+        ownershipPointCount += 1;
+      }
+    }
+    const bool mismatch =
+      policyDiff >= 0.008 || valueDiff >= 0.015 || scoreDiff >= 0.15 || ownershipDiff >= 0.1;
+    if(mismatch && mismatchPrintCount < 30) {
       cout << "Batching mismatch at item " << i
            << ": policy " << policyDiff
            << " value " << valueDiff
            << " score " << scoreDiff
-           << " ownership " << ownershipDiff << endl;
+           << " ownership " << ownershipDiff
+           << " ownershipPointMax " << maxOwnershipPointDiff
+           << " ownershipPointMean " << sumItemOwnershipPointDiff / (board.x_size * board.y_size)
+           << endl;
+      mismatchPrintCount += 1;
     }
-    testAssert(policyDiff < 0.008);
-    testAssert(valueDiff < 0.015);
-    testAssert(scoreDiff < 0.15);
-    testAssert(ownershipDiff < 0.1);
+    if(policyDiff >= 0.008)
+      policyMismatchCount += 1;
+    if(valueDiff >= 0.015)
+      valueMismatchCount += 1;
+    if(scoreDiff >= 0.15)
+      scoreMismatchCount += 1;
+    if(ownershipDiff >= 0.1)
+      ownershipMismatchCount += 1;
   }
+  cout << "Batching diff summary: policy max " << maxPolicyDiffSeen
+       << " failures " << policyMismatchCount
+       << ", value max " << maxValueDiffSeen
+       << " failures " << valueMismatchCount
+       << ", score max " << maxScoreDiffSeen
+       << " failures " << scoreMismatchCount
+       << ", ownership aggregate max " << maxOwnershipAggregateDiffSeen
+       << " failures " << ownershipMismatchCount
+       << ", ownership point max " << maxOwnershipPointDiffSeen
+       << " mean " << sumOwnershipPointDiff / ownershipPointCount
+       << endl;
+  testAssert(
+    policyMismatchCount == 0 && valueMismatchCount == 0 && scoreMismatchCount == 0 &&
+    ownershipMismatchCount == 0
+  );
 
   delete nnEval;
   cout << "Done" << endl;

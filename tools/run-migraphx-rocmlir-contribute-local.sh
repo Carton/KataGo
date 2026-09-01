@@ -7,8 +7,9 @@ set -euo pipefail
 
 REPO_ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
 
-export KATAGO_BIN="${KATAGO_BIN:-$REPO_ROOT/cpp/build-migraphx-mlir-distributed/katago}"
-export KATAGO_MIGRAPHX_ROOT="${KATAGO_MIGRAPHX_ROOT:-/tmp/katago-migraphx-install-mlir}"
+export KATAGO_BIN="${KATAGO_BIN:-$REPO_ROOT/cpp/build-migraphx-native-distributed/katago}"
+export KATAGO_MIGRAPHX_ROOT="${KATAGO_MIGRAPHX_ROOT:-/home/user/tmp/katago-migraphx-install-mlir}"
+export KATAGO_ROCM_ROOT="${KATAGO_ROCM_ROOT:-/home/user/devel/projects/katago_1.18.1/rocm-gfx1151-7.14.0}"
 # On gfx1151, preserve hipBLAS dot kernels while compiling transformer attention
 # and convolution with rocMLIR. This is the policy validated by the microbenchmark.
 export MIGRAPHX_MLIR_USE_SPECIFIC_OPS="${MIGRAPHX_MLIR_USE_SPECIFIC_OPS:-attention,~dot,~fused_dot}"

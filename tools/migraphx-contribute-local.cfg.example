@@ -15,7 +15,8 @@ numNNServerThreadsPerModel = 1
 migraphxUseFP16 = true
 migraphxTransformerNHWC = true
 migraphxProgramCache = true
-migraphxBatchBuckets = true
+migraphxBatchBuckets = false
+nnMaxBatchSize = 10
 
 watchOngoingGameInFile = false
 reportPerformanceEvery = 120
