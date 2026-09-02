@@ -1044,6 +1044,34 @@ backendRefTestLenienceFactor）。FP16 门挂 → **自动换 FP32 evaluator 继
 全 FP16 在 s11001M 上的 0.872x。若未来某代网络顶爆 FP16 门，mixed（~288 nn/s，FP16 的 72%）
 是远优于 FP32（~35 nn/s，9%）的中间回退档。建议：后端自动化回退链 FP16→mixed→FP32。
 
+## 降级链实现与端到端验证（2026-09-03，commit c3819484）
+
+### 实现
+
+`NeuralNet::getPrecisionFallbackConfig(cfg)`（nninterface.h，全部 8 个后端实现，默认空）：
+后端在 FP16 门失败时可提供一个"降精度重试配置"。contribute 在落到 FP32 前先用该配置重建
+evaluator 并重跑同一套 19x19+矩形误差门。MIGraphX 后端仅在当前为全图量化时提供
+`migraphxFP16QuantizeOps=convolution,dot`；其余后端行为不变。worktree（rocm-1.18.1-cap-backport
+0197823a）同步了通用部分，对 ROCm 后端惰性。
+
+### 数值口径更正 + 端到端演示
+
+真实 contribute 门的 cap=min(7,1+maxBatch/2)=6 只限制分组大小；生产配置 batchBuckets=false 下
+静态 batch-10 程序把每次 forward 补齐到 10，因此**门的数值口径是 batch-10**（此前"cap6 门
+0.883x 可过"的结论口径错误——真实门会以 b10 数值判定，s11341M 的 1.02x 会实际触发降级）。
+
+端到端演示（本地 server 下发 kata1-tf2-b10c384-s2941M-d5872M，其在 b10 门数值下超限）：
+- 03:07:19 Testing loaded net（FP16 全图）
+- 03:08:26 FP16 门失败 → "Trying reduced precision configuration ... before falling back to FP32"
+- 03:10:12 mixed（quantizeOps=convolution,dot）通过门 → "using it for model ..." → Testing loaded net okay
+- 03:10:20 对局开始，稳态 1227 nn evals/s（b10c384 小网络），数据正常上传
+- forcequit 干净退出；演示网络已降级归档（保留其对局外键），server latest 恢复 s11001M
+
+运维注意：本地 server 的 git_revision_hash_whitelist 是换行分隔文本字段，必须按行追加
+（is_git_in_whitelist 按行 split），不能当 list 赋值；docker exec 需显式传
+CELERY_BROKER_URL/DATABASE_URL（entrypoint 运行时导出，Config.Env 不含）。当前白名单已重建，
+含 80ab6db7-dirty-migraphx；提交后新 hash（c3819484 系列）需要再入白名单。
+
 日志：/tmp/crossnet-*.log（MIGraphX）、/tmp/crossnet-rocm-*.log（官方）；缓存：
 /home/user/tmp/katago-crossnet-cache/。
 
