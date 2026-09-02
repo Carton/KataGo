@@ -910,3 +910,153 @@ batch=10 已加载成功后，第二个 evaluator 会以泛化的 `Failed to cal
 - FP32 batch=1 与 batch=10 均完成编译和 forward；batch=10 为 35.21 nn eval/s，足够启动校验。
 - FP16 batch=10 仍加载原 fused 程序，回归为 415.88 nn eval/s。
 - rocMLIR 构建脚本会自动应用该 patch，并显式构建包含此 pass 的 `migraphx_gpu` target。
+
+## 2026-09-02 晚：干净基线重测与归因修正（重要）
+
+### 官方基线此前被污染
+
+上午记录的"官方 ROCm 346.29 nn/s"几乎可以确定是在 GPU 共享下测得：官方 contribute 进程
+04:30 重启并持续计算，而官方基线测于 06:30–07:00。晚间 GPU 独占、同条件交错重测（20 线程 /
+1000 visits / 10 positions / cap 10，同一 benchmark 命令）：
+
+| 配置 | nn eval/s | 相对官方 stock |
+|---|---:|---:|
+| 官方 1.18.1 发布二进制（stock） | 421.6（3 次）/ 423.1（2 次复测） | 基准 |
+| 官方 + 全图 FP16 norm/RoPE 内核实验 | 416.7（3 次） | -1.2% |
+| MIGraphX all（当前默认） | 399.6（3 次）/ 401.8（2 次复测） | **-5.3%** |
+| MIGraphX mixed（convolution,dot） | 288.0（3 次） | -32% |
+
+结论：干净同条件对比下官方引擎比当前 MIGraphX 构建快约 5%。此前"MIGraphX +15%"不成立；
+阶梯内部结论（rocMLIR attention 融合使 MIGraphX 翻倍）为同时同条件 A/B，仍然有效。
+教训与规则：今后所有基准必须确认 GPU 独占（`rocm-smi --showpidgpus` 查无其他进程）并交错
+A/B 后才可记录。
+
+### 全图 FP16 不是可移植的性能来源
+
+在 1.18.1 worktree（`../KataGo-rocm-fp16exp`，基线 92ee95c0）把 transformer 热路径 float
+内部数学改为 half（fused residual+RMSNorm 标量/向量化、spatialRMSNorm sum/apply、RoPE）：
+19x19 gate 裕量 0.221x（原 0.194x），性能 416.7，无收益。与官方源码
+`cudaandrocmbackend.inc` 中对 FP16-compute GEMM 的历史注释一致：这些 kernel 带宽瓶颈，
+FP32 计算近乎免费。MIGraphX 的全图量化不是它接近官方的原因，反而是其正确性裕量紧张的
+原因（19x19 裕量 0.872x vs 官方 0.194x）。
+
+### MIGraphX 侧混合精度实验（convolution,dot）
+
+`migraphxFP16QuantizeOps` 配置（默认 all 不变现状）允许按算子类型量化。mixed 模式：
+9x9/13x13/19x19 testgpuerror 全部大幅通过（0.657x/0.436x/0.370x），2856 位 batching 与
+全对称 canary 通过，坐实"全图量化是小棋盘超限根因"；但性能 288（-28%），比官方慢 17%，
+不具实用性。中间方案（+mul,add,softmax,exp 等）9x9 = 1.14x 反而更差，被否。
+
+### 真实 contribute 差距的直接 A/B（最终定案）
+
+官方 contribute 当日全天实测 326–342 nn/s，而同二进制 benchmark 可达 423：基准测试与真实
+对局不是同一种负载（固定 10 个局面 NN cache 命中率极高、密集满 batch；真实对局局面唯一、
+请求更碎），二者不能互相预测。真实 contribute 的三方直接对照（同 server、同模型、20 局、
+GPU 独占、reportPerformanceEvery=120，取启动窗口后的稳态）：
+
+| 客户端 | 稳态 nn eval/s | 相对官方 stock |
+|---|---:|---:|
+| 官方 stock（maxBatch 自动推导） | ~335（全天 326–342） | 基准 |
+| 官方 + batch-cap 回 port（cap=10） | ~343.8（343.5/343.7/344.1/343.9） | +2.7% |
+| MIGraphX all + cap（当前构建） | ~400（401.9/401.1/399.5/397.0） | **+19%** |
+
+cap 回 port 对官方只有 +2.7%，"cap 是领先主因"的假设不成立——官方 ROCm 后端是 Dynamic
+策略、按实际行数启动 kernel，本就没有静态 padding 浪费；"+56% padding"是 MIGraphX 静态
+程序特有的病理。真实 contribute 的 MIGraphX 领先来自引擎路径本身（rocMLIR fused attention、
+NHWC 主干、静态 batch-10 + program cache 的组合），对真实对局的碎片化请求模式更友好。
+
+注意基准结论与真实结论方向相反（benchmark：官方 423 > MIGraphX 402；真实 contribute：
+MIGraphX 400 > 官方+cap 344），以真实 contribute 为准作为 contribute 场景的最终依据；
+benchmark 只用于引擎内部的受控 A/B。
+
+### cap 2x2 交叉复测与 -fixed-batch-size 敏感性（2026-09-02 深夜补充）
+
+复盘发现此前缺失"官方无 cap"的干净对照，补 2x2（同条件交错 2 轮，均不带
+`-fixed-batch-size` benchmark 旗标；no-cap 即自动推导 maxBatch=20）：
+
+| 配置 | no-cap | cap=10 | cap 收益 |
+|---|---:|---:|---:|
+| 官方 ROCm | 388.4 / 371.7（380.0） | 393.8 / 373.4（383.6） | **+0.9%（噪声级）** |
+| MIGraphX（bucket 阶梯 vs 静态 10） | 263.7 / 299.4（281.6） | 400.2 / 394.8（397.5） | **+41%** |
+
+结论修正：**cap 从来只对 MIGraphX 重要**（静态程序 padding 病理），对官方 Dynamic 后端
+在 benchmark 里也只有噪声级影响——上午"官方 307.81→346.29（+12.5%）"是污染条件下的
+测量伪象，cap 对官方在 benchmark 和真实 contribute（+2.7%）里都不是杠杆。
+
+另发现 benchmark 旗标 `-fixed-batch-size 10` 本身使官方数字虚高约 10%（带旗标 422.9
+vs 不带 383.6；MIGraphX 仅 -1%，397.5 vs 402）：它强制基准以固定 batch 提交请求，对
+官方Dynamic 后端的评测吞吐有利。上午官方 307→346→423 的巨大散布主要来自 三者叠加：
+GPU 共享污染、单次运行无重复、harness 旗标不一致。
+
+去掉该旗标后，benchmark 排名与真实 contribute 一致：MIGraphX 397.5 > 官方 383.6
+（+3.6%），方向与真实对局（+16%）相同、幅度较小。全部结论以真实 contribute 为最终权威：
+官方 ~335（stock）/ ~344（+cap），MIGraphX ~400。
+
+## 跨网络裕量实测与纠错机制验证（2026-09-03）
+
+### 0.872x 的计算方式（testgpuerror 机制确认）
+
+同一网络建两个 evaluator（当前配置 FP16 vs FP32 参照，同后端同 batch），对编译进二进制的
+19x19 自对弈局面集逐局面计算 9 项误差指标（winrate/lead/scoreMean/scoreStdev/topPolicyDelta/
+policyKLDiv/stWL/stSc/ownership），每项排序后取 99% 分位与最大值对照限值（99% 组 winrate 2.0%，
+max 组 5.0% 等），全体指标×分组里最差的 误差/限值 比值即 "closest margin"。1x 顶格仍算通过。
+quick 模式 = 固定种子 30% 子采样（669/2247 局面，确定性可复现）。
+
+### 跨网络 quick 测试（batch 10，MIGraphX vs 官方 ROCm 1.18.1）
+
+模型取自官方 contribute 目录（~/devel/projects/katago_1.18.1/contrib/kata1/models），两二进制
+同协议（quick、batch 10、19x19、FP16 生产配置）：
+
+| 网络 | MIGraphX 99% / 最差 max | 官方 ROCm 99% / 最差 max | 倍差 |
+|---|---|---|---:|
+| kata1-tf3-b11c768-s11001M（当前用） | 0.872x / 0.751x | 0.194x / 0.227x | 4.5x |
+| kata1-tf3-b11c768-s11341M（服务器最新下发） | **1.02x** / 0.874x（FAIL） | 0.219x / 0.157x | 4.7x |
+| kata1-b28c512nbt-s8566598912 | 0.372x / 0.188x | 0.0812x / 0.0497x | 4.6x |
+| kata1-b18c384nbt-s6706197504 | 0.366x / 0.267x | 0.0888x / 0.093x | 4.1x |
+| kata1-b60c320-s7060499712（CNN） | 0.143x / 0.082x | 0.117x / 0.0683x | 1.2x |
+| FP32（各网络） | 0x | 0x（batched ≤0.0004x） | — |
+
+追加口径：s11341M 全量 2247 局面 = 0.969x（99% 组）/ **0.993x（max 组，winrate max 4.97% vs
+限 5.0%）**，通过但裕量耗尽；s11341M quick batch6（= contribute 内建门的确切口径，cap=min(7,1+10/2)）
+= 0.883x，当前仍能过客户端门。结论：**裕量是逐网络性质，且随训练代际漂移**——同一 run 一代内
+MIGraphX 0.872x→1.02x，而官方只 0.194x→0.219x（几乎不动）。漂移敏感度是我们全图 FP16 的性质
+（norm/heads 半精度放大权重尺度漂移），不是网络本身；官方靠寄存器级 FP32 norm/heads 天然吸收。
+CNN（b60c320）两者几乎持平（1.2x），佐证裕量差异来自 transformer 的 norm/heads 量化而非引擎。
+
+### contribute 内建纠错机制（代码 + 日志实证）
+
+每次加载新网络（contribute.cpp:940-1020）依次跑：模型 sha256 → FP16-vs-FP32 quick 对照门
+（19x19+矩形，cap≤6）→ 绝对参考输出门（编译内参考数据，server 端可按网络调
+backendRefTestLenienceFactor）。FP16 门挂 → **自动换 FP32 evaluator 继续**（"using FP32 instead"，
+本构建 ~35 nn/s）；FP32 门或参考门挂 → 拒绝运行。失败模式是降级或停，不会静默产出坏数据。
+本仓库 contribute 日志实证：`Testing loaded net`(19:23:32) → `Testing loaded net okay`(19:28:56)。
+
+### server 端检测能力（katago-server 源码确认）
+
+上传路径 validate_game_npzdata 仅做结构校验（NaN/形状/数值范围），防灾难性损坏、不防亚限漂移；
+无按用户统计 QA；rating 为对局结果贝叶斯迭代（update_bayesian_rating），对亚 0.1% 胜率值漂移
+不敏感（对局随机性远大于此）；训练侧靠多客户端数据聚合稀释 + run 主人监控训练曲线。防漂移的
+主防线即客户端门，设计如此。
+
+### mixed 精度回退档验证（s11341M，quick b10）
+
+`migraphxFP16QuantizeOps = convolution,dot`：0.747x（99% 组）/ 0.454x（max 组）通过，优于
+全 FP16 在 s11001M 上的 0.872x。若未来某代网络顶爆 FP16 门，mixed（~288 nn/s，FP16 的 72%）
+是远优于 FP32（~35 nn/s，9%）的中间回退档。建议：后端自动化回退链 FP16→mixed→FP32。
+
+日志：/tmp/crossnet-*.log（MIGraphX）、/tmp/crossnet-rocm-*.log（官方）；缓存：
+/home/user/tmp/katago-crossnet-cache/。
+
+### 官方 + cap 回 port 验证（已完成，2026-09-02 23:07）
+
+1.18.1 worktree（`../KataGo-rocm-fp16exp`，FP16 实验已 revert，仅保留 cap 补丁 +
+contribute 的 max-batch 日志；BUILD_DISTRIBUTED=1）：
+- 快速稳定性（contribute 前置 gate）：runtests 通过；testgpuerror 19 与官方发布版逐位一致
+  （0.194x，winrate 0.38757% vs 0.38758%）；runnnbatchingtest 2856 位通过；
+  benchmark 423.40（avgBatchSize 9.78）。
+- 真实 contribute：启动日志确认 "Neural net evaluator max batch size = 10"（官方原版为
+  自动推导的 20）；稳态 ~343.8 nn/s（4 个窗口如上）；完成 17 局上传入库后 forcequit，
+  日志 `All cleaned up, quitting`，共处理 736755 rows。
+- 产出物：worktree 补丁未提交（setup.cpp + contribute.cpp，共 6 行改动）；运行日志
+  /tmp/katago-rocmcap-run.log；base dir `katago_contribute_rocmcap_local/`；
+  server 白名单新增 `92ee95c0...-dirty-rocm`。
