@@ -10,7 +10,7 @@
 不能把结论扩大成“任意棋盘尺寸的 MIGraphX FP16 都通过”。使用独立 9x9 NN buffer 时，当前 tf3 网络的 MIGraphX FP16 在 KataGo `testgpuerror` 的 winrate 99% gate 上轻微失败：2.00766%，阈值为 2.0%。同项 MIGraphX FP32 完全通过，官方 ROCm FP16 也通过。因此：
 
 - 当前 kata1 contribute 固定 19x19 buffer，且本地真实对局全部为 19x19，不触发该失败路径。
-- 原生 9x9 分析、GTP 或任何把 NN buffer 缩到 9x9 的程序，在问题解决前应设置 `migraphxUseFP16=false`。
+- 原生 9x9 分析、GTP 或任何把 Transformer NN buffer 改成非 19x19 的程序，现在默认自动回退到 FP32；只有显式设置 `migraphxAllowFP16ForNon19x19=true` 才会走尚未验证的小 buffer FP16 路径。
 - 13x13 FP16 虽通过，但 winrate 99% 为 1.99752%，只剩 0.999 倍 gate 裕量，也不应无条件推广。
 
 ## 被测对象
@@ -76,7 +76,9 @@ gfx11 patch 只禁止 FP32 attention 建 rocMLIR fused group，FP32 保留普通
 
 19x19 fixed batch 10 的 FP16 full batching 差异全部为 0，distributed gate、绝对 backend reference、8-symmetry canary 和真实游戏均通过。最新 patch 没有破坏 FP16 fused-attention 路径。
 
-9x9 独立 buffer 的失败是真实且可重复的 MIGraphX FP16 数值问题，但不是 batching 问题：singleton 和 batched 结果完全相同；相对 FP32 的 99% 尾部误差略超 gate。当前正式 19x19 contribute 不进入该 shape。
+9x9 独立 buffer 的失败是真实且可重复的 MIGraphX FP16 数值问题。此前的“不是 batching 问题”结论需要收窄：singleton 和 batched 结果完全相同，足以排除 padding row 污染或跨 batch-row 计算，但这两者实际都运行静态 batch-10 程序，不能排除编译 batch shape 改变 rocMLIR 内核选择。真正的静态 batch-1 对照已加入回归脚本，等待下一次允许 GPU 测试时执行。
+
+代码检查还发现，当前无参数 `migraphx::quantize_fp16` 在 MIGraphX 2.16 中等价于量化 `all` 算子，并不会像原注释所说保留 RMSNorm reduction 和 heads 为 FP32。TensorRT 会按 ONNX emitter 记录的节点名称对这些区域做 FP32 pinning，官方 ROCm 也对敏感 reduction/accumulation 使用 FP32；MIGraphX 的公开量化接口只能按算子类型筛选，不能直接复刻该逐节点策略。这是小 buffer 数值裕量不足的更直接代码风险。现阶段的安全修复是：Transformer 模型仅允许已完整验证的 19x19 buffer 默认使用 FP16，其他尺寸自动回退 FP32；后续再用 batch-1/10 与 rocMLIR-attention 开关的 2x2 测试定位后，决定是否实现或上游扩展真正的混合精度 pinning。
 
 ## 日志与证据
 
@@ -100,7 +102,7 @@ gfx11 patch 只禁止 FP32 attention 建 rocMLIR fused group，FP32 保留普通
 1. 本报告完整验证的是当前 tf3 发布网络，不是 `contrib/kata1/models` 中约 10 GB 的每一个历史网络。新网络或不同网络结构仍需单独 preflight。
 2. KataGo 的 `runnnlayertests` 在 MIGraphX 构建上输出 `Tested 0 configurations`；MIGraphX 尚未接入直接 layer-test hooks，不能把该命令算作算子级覆盖。
 3. 只在 gfx1151 和当前 MIGraphX/ROCm 组合上验证。换 AMD GPU、MIGraphX commit、ROCm/rocMLIR 版本或算子路由都必须重新跑 gate。
-4. 固定 batch 10 已验证；此前 small buckets 2/4/6/8 均出现 correctness failure，不能重新启用。
+4. 固定 batch 10 的 19x19 路径已验证；此前 small buckets 2/4/6/8 均出现 correctness failure，不能重新启用。9x9/13x13 仍需用真正编译的 batch-1 对照确认静态 batch shape 是否影响误差。
 5. 9x9 独立 FP16 buffer 当前不通过；13x13 的 99% gate 裕量也很小。
 
 ## 正式使用约束与后续 gate
@@ -111,6 +113,7 @@ gfx11 patch 只禁止 FP32 attention 建 rocMLIR fused group，FP32 保留普通
 nnMaxBatchSize = 10
 migraphxBatchBuckets = false
 migraphxUseFP16 = true
+migraphxAllowFP16ForNon19x19 = false
 migraphxTransformerNHWC = true
 migraphxProgramCache = true
 ```
@@ -124,7 +127,7 @@ MIGRAPHX_MLIR_USE_SPECIFIC_OPS='attention,~dot,~fused_dot'
 运行约束：
 
 - 仅把 FP16 结论用于 19x19 kata1 contribute。
-- 9x9 独立 NN buffer 使用 `migraphxUseFP16=false`。
+- 非 19x19 Transformer NN buffer 保持 `migraphxAllowFP16ForNon19x19=false`（默认值），由 backend 自动使用 FP32。
 - 保留 distributed 每次换网后的 FP16-vs-FP32 startup gate，不要为了缩短启动时间跳过。
 - 新模型至少重跑 FP16/FP32 full batching、`testbackendreference`、全部 symmetry canary，以及 19/rectangle contribute startup gate。
 - 任何改动 batch buckets、rocMLIR 路由、MIGraphX/ROCm 或 GPU 型号的实验，都必须把上述 correctness gate 放在性能比较之前。

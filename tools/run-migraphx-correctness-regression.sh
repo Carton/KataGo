@@ -15,6 +15,7 @@ set -uo pipefail
 #
 # Set SKIP_ROCM_REFERENCE=1 when the official ROCm binary is unavailable.
 # Set SKIP_KNOWN_XFAIL=1 to omit the known 9x9-buffer FP16 diagnostic.
+# Set SKIP_BATCH_SHAPE_DIAGNOSTICS=1 to omit the true static-batch-1 9x9/13x13 observations.
 
 REPO_ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
 
@@ -29,6 +30,7 @@ MIGRAPHX_CACHE_DIR="${MIGRAPHX_CACHE_DIR:-$REPO_ROOT/katago_contribute_migraphx_
 MIGRAPHX_MLIR_USE_SPECIFIC_OPS="${MIGRAPHX_MLIR_USE_SPECIFIC_OPS:-attention,~dot,~fused_dot}"
 SKIP_ROCM_REFERENCE="${SKIP_ROCM_REFERENCE:-0}"
 SKIP_KNOWN_XFAIL="${SKIP_KNOWN_XFAIL:-0}"
+SKIP_BATCH_SHAPE_DIAGNOSTICS="${SKIP_BATCH_SHAPE_DIAGNOSTICS:-0}"
 
 # The cross-backend comparison reports sums of squared errors over 254 positions
 # (and all policy points). These defaults are deliberately much looser than the
@@ -77,11 +79,13 @@ Required gates:
 
 Known diagnostic:
   13 testgpuerror 9 FP16 quick (expected failure on current gfx1151 build)
+  14 testgpuerror 9 FP16 quick, true static batch 1 (observation; baseline not established)
+  15 testgpuerror 13 FP16 quick, true static batch 1 (observation; baseline not established)
 
 Official ROCm comparisons (unless SKIP_ROCM_REFERENCE=1):
-  14 official ROCm 9 FP16/FP32 quick
-  15 official ROCm FP32 reference generation
-  16 MIGraphX FP32 vs official ROCm FP32 comparison
+  16 official ROCm 9 FP16/FP32 quick
+  17 official ROCm FP32 reference generation
+  18 MIGraphX FP32 vs official ROCm FP32 comparison
 
 Coverage observation:
   runnnlayertests (currently reports 0 MIGraphX configurations; not counted as a pass)
@@ -140,6 +144,9 @@ migraphxUseFP16 = true
 migraphxTransformerNHWC = true
 migraphxProgramCache = true
 migraphxBatchBuckets = false
+# This suite intentionally exercises the raw, unguarded small-buffer FP16 path. Production
+# configs should leave this false (or unset) until their exact platform and static shapes pass.
+migraphxAllowFP16ForNon19x19 = true
 homeDataDir = $MIGRAPHX_CACHE_DIR
 EOF
 cat >"$ROCM_CONFIG" <<EOF
@@ -228,8 +235,33 @@ run_known_9x9_fp16_xfail() {
   fi
 }
 
+run_batch_shape_observation() {
+  local label="$1"
+  local board_size="$2"
+  local log="$LOG_DIR/$label.log"
+
+  echo
+  echo "===== RUN $label ====="
+  "$KATAGO_BIN" testgpuerror \
+    -config "$MGX_CONFIG" \
+    -model "$KATAGO_MODEL" \
+    -boardsize "$board_size" \
+    -quick \
+    -override-config nnMaxBatchSize=1,migraphxAllowFP16ForNon19x19=true \
+    2>&1 | tee "$log"
+  local status=${PIPESTATUS[0]}
+
+  if grep -q 'Computed stats on ' "$log"; then
+    echo "===== OBSERVATION $label (exit $status; inspect the log before setting a gate) ====="
+    SKIPS=$((SKIPS + 1))
+  else
+    echo "===== FAIL $label: no completed numerical statistics (exit $status) =====" >&2
+    FAILURES=$((FAILURES + 1))
+  fi
+}
+
 run_official_rocm_reference_generation() {
-  local label="15-official-rocm-fp32-reference"
+  local label="17-official-rocm-fp32-reference"
   local log="$LOG_DIR/$label.log"
   local reference_file="$TMP_ROOT/official-rocm-fp32-manyposes.txt"
 
@@ -250,8 +282,8 @@ run_official_rocm_reference_generation() {
 }
 
 check_cross_backend_error_limits() {
-  local label="16-migraphx-fp32-vs-official-rocm-fp32-limits"
-  local input_log="$LOG_DIR/16-migraphx-fp32-vs-official-rocm-fp32.log"
+  local label="18-migraphx-fp32-vs-official-rocm-fp32-limits"
+  local input_log="$LOG_DIR/18-migraphx-fp32-vs-official-rocm-fp32.log"
 
   echo
   echo "===== RUN $label ====="
@@ -330,15 +362,23 @@ else
   run_known_9x9_fp16_xfail
 fi
 
+if [[ "$SKIP_BATCH_SHAPE_DIAGNOSTICS" == "1" ]]; then
+  echo "SKIP true static-batch-1 small-buffer diagnostics (SKIP_BATCH_SHAPE_DIAGNOSTICS=1)"
+  SKIPS=$((SKIPS + 2))
+else
+  run_batch_shape_observation "14-testgpuerror-9-fp16-static-batch1" 9
+  run_batch_shape_observation "15-testgpuerror-13-fp16-static-batch1" 13
+fi
+
 if [[ "$SKIP_ROCM_REFERENCE" == "1" ]]; then
   echo "SKIP official ROCm comparisons (SKIP_ROCM_REFERENCE=1)"
   SKIPS=$((SKIPS + 3))
 else
-  run_gate "14-official-rocm-testgpuerror-9-quick" \
+  run_gate "16-official-rocm-testgpuerror-9-quick" \
     "$ROCM_KATAGO_BIN" testgpuerror -config "$ROCM_CONFIG" -model "$KATAGO_MODEL" -boardsize 9 -quick
 
   run_official_rocm_reference_generation
-  run_gate "16-migraphx-fp32-vs-official-rocm-fp32" \
+  run_gate "18-migraphx-fp32-vs-official-rocm-fp32" \
     "$KATAGO_BIN" runnnonmanyposestest \
     "$KATAGO_MODEL" false false 0 false "$TMP_ROOT/official-rocm-fp32-manyposes.txt"
   check_cross_backend_error_limits

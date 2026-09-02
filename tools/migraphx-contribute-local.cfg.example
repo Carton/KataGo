@@ -15,6 +15,9 @@ numNNServerThreadsPerModel = 1
 migraphxUseFP16 = true
 migraphxTransformerNHWC = true
 migraphxProgramCache = true
+# Transformer FP16 has only been validated with a 19x19 NN buffer on this build. The backend
+# automatically falls back to FP32 for other buffer sizes unless this expert opt-in is true.
+migraphxAllowFP16ForNon19x19 = false
 # One static MIGraphX program avoids the correctness regressions observed in small buckets.
 # Distributed contribute honors nnMaxBatchSize; with 20 games this caps requests at batch 10.
 migraphxBatchBuckets = false

@@ -109,20 +109,45 @@ ComputeContext* NeuralNet::createComputeContext(
   ConfigParser& cfg
 ) {
   (void)gpuIdxs;
-  (void)logger;
 
   ComputeContext* context = new ComputeContext();
   context->nnXLen = nnXLen;
   context->nnYLen = nnYLen;
   context->useFP16Mode = useFP16Mode;
   context->homeDataDirOverride = homeDataDirOverride;
+  const bool modelHasTransformerBlocks =
+    NeuralNet::getModelDesc(loadedModel).hasAnyTransformerBlocks();
+  // The current MIGraphX FP16 path quantizes the whole parsed graph. Unlike TensorRT, MIGraphX's
+  // public quantization API cannot pin the emitter's named RMSNorm/head regions to FP32; it can
+  // only select operator TYPES. On gfx1151 this is inside KataGo's gate at 19x19, but a true 9x9
+  // NN buffer exceeds the winrate gate slightly and 13x13 has almost no margin. Do not silently
+  // extend the validated 19x19 result to other static spatial shapes for transformer models.
+  //
+  // The opt-in is deliberately explicit. It is useful for the correctness suite and for a future
+  // MIGraphX/rocMLIR combination that has independently passed the small-buffer gates. Convnets
+  // retain the old behavior because the observed issue is on the transformer/attention path.
+  const bool allowFP16ForNon19x19 =
+    cfg.contains("migraphxAllowFP16ForNon19x19") ?
+      cfg.getBool("migraphxAllowFP16ForNon19x19") : false;
+  if(
+    modelHasTransformerBlocks && (nnXLen != 19 || nnYLen != 19) &&
+    !allowFP16ForNon19x19 && context->useFP16Mode != enabled_t::False
+  ) {
+    context->useFP16Mode = enabled_t::False;
+    if(logger != NULL)
+      logger->write(Global::strprintf(
+        "MIGraphX backend: using FP32 for transformer NN buffer %dx%d; only 19x19 FP16 is "
+        "currently validated (set migraphxAllowFP16ForNon19x19=true only after validating this "
+        "GPU, model, MIGraphX/rocMLIR build, and static batch shape)",
+        nnXLen, nnYLen));
+  }
   // Mirrors the TensorRT backend's trtTransformerNHWC and defaults to true. MIGraphX folds the
   // final NCHW conversion into OutputPolicy's physical strides; getOutput explicitly materializes
   // that strided result before decoding it, so the faster channel-last transformer trunk is safe.
   // Convnets ignore this setting because the emitter only takes this path for transformer blocks.
   context->transformerNHWC =
     (cfg.contains("migraphxTransformerNHWC") ? cfg.getBool("migraphxTransformerNHWC") : true) &&
-    NeuralNet::getModelDesc(loadedModel).hasAnyTransformerBlocks();
+    modelHasTransformerBlocks;
   context->dumpDebugModelToDir =
     cfg.contains("migraphxDumpDebugModelToDir") ? cfg.getString("migraphxDumpDebugModelToDir") : "";
   auto getEnv = [](const char* name) {
@@ -494,10 +519,10 @@ struct ComputeHandle {
         migraphx::program bucketProg = migraphx::parse_onnx_buffer(onnxBytes, onnxOptions);
 
         if(ctx->useFP16Mode == enabled_t::True || ctx->useFP16Mode == enabled_t::Auto) {
-          // quantize_fp16 converts convolutions and dots to FP16 while leaving the reductions that
-          // feed RMSNorm and the policy/value heads in FP32, which is the same split the TensorRT
-          // backend enforces via per-layer setPrecision. All CDNA parts have fast FP16 so Auto
-          // enables it, matching the TensorRT backend's platformHasFastFp16 behavior.
+          // With no operator-name list, this MIGraphX API quantizes "all" operations. In
+          // particular, it does NOT honor OnnxModelBuilder's named FP32 regions the way TensorRT
+          // does. The non-19x19 transformer guard in createComputeContext therefore keeps
+          // unvalidated spatial shapes in full FP32 instead of claiming mixed-precision safety.
           migraphx::quantize_fp16(bucketProg);
           usingFP16 = true;
         }
@@ -1046,10 +1071,12 @@ void NeuralNet::getOutput(
   // Give every padding row a fully on-board mask (all ones) so maskSum == H*W. The rows then
   // compute finite values from zero spatial input and are discarded.
   //
-  // Note: this does NOT fix the transformer policy discrepancy — that was the original hypothesis
-  // and it was disproved (the error was bit-identical afterwards, because the single-position test
-  // path never pads at all). This guard matters for the MCTS path, where short batches are real.
-  // Re-padded on every call rather than cached: a larger batch overwrites this region with real
+  // This did NOT fix the transformer policy discrepancy: changing the padding mask left the
+  // singleton and multi-row results bit-identical. That rules out contamination from the padding
+  // rows, but both paths still execute the same larger static program, so it does not rule out a
+  // compiler/kernel choice that depends on the compiled batch shape. This guard still matters for
+  // the MCTS path, where short batches are real. Re-padded on every call rather than cached: a
+  // larger batch overwrites this region with real
   // data, so a later smaller batch would otherwise inherit stale rows. With bucketing this is
   // doubly true, since consecutive evals may run different-sized programs over the same buffers.
   // The copy is one contiguous memcpy of (shapeBatchSize-batchSize) mask rows and is negligible
