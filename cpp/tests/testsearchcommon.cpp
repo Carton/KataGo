@@ -233,6 +233,9 @@ NNEvaluator* TestSearchCommon::startNNEval(
     const char* bucketsEnv = std::getenv("MIGRAPHX_BATCH_BUCKETS");
     if(bucketsEnv != NULL && string(bucketsEnv) != "")
       cfg.overrideKey("migraphxBatchBuckets", string(bucketsEnv));
+    const char* quantizeOpsEnv = std::getenv("MIGRAPHX_FP16_QUANTIZE_OPS");
+    if(quantizeOpsEnv != NULL && string(quantizeOpsEnv) != "")
+      cfg.overrideKey("migraphxFP16QuantizeOps", string(quantizeOpsEnv));
   }
   int numNNServerThreadsPerModel = 1;
   bool nnRandomize = false;

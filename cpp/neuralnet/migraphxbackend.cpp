@@ -89,6 +89,9 @@ struct ComputeContext {
   enabled_t useFP16Mode;
   string homeDataDirOverride;
   bool transformerNHWC;  // ONNX emitter: run transformer blocks channel-last
+  // FP16 quantization scope: "all", or a comma-separated MIGraphX operator-name list
+  // (e.g. "convolution,dot"). Part of the program-cache key via compilerEnvSignature.
+  string fp16QuantizeOps;
   string dumpDebugModelToDir;
   // Environment-controlled MIGraphX settings can change compiler/kernel paths. Keep the relevant
   // values used for compilation so program-cache keys cannot cross-contaminate policies.
@@ -154,12 +157,31 @@ ComputeContext* NeuralNet::createComputeContext(
     const char* value = std::getenv(name);
     return value != nullptr ? string(value) : string();
   };
+  // FP16 quantization scope. MIGraphX's truncate_float pass selects instructions by operator
+  // TYPE only, so TensorRT's node-named FP32 pinning (every RMSNorm reduction plus the
+  // trunk-tip norm and policy/value heads, recorded as katago.fp32Nodes.* metadata) cannot be
+  // reproduced exactly. "all" quantizes the whole graph, including those regions; a list such
+  // as "convolution,dot" quantizes only the listed operators and keeps everything else - in
+  // particular the RMSNorm reductions and the heads' non-GEMM math - in FP32, the closest
+  // available approximation of the TensorRT/CUDA/ROCm mixed-precision split.
+  if(cfg.contains("migraphxFP16QuantizeOps")) {
+    vector<string> ops;
+    for(const string& rawOp: Global::split(cfg.getString("migraphxFP16QuantizeOps"), ',')) {
+      string op = Global::trim(rawOp);
+      if(!op.empty())
+        ops.push_back(op);
+    }
+    context->fp16QuantizeOps = ops.empty() ? string("all") : Global::concat(ops, ",");
+  }
+  else
+    context->fp16QuantizeOps = "all";
   context->compilerEnvSignature =
     "MIGRAPHX_MLIR_USE_SPECIFIC_OPS=" + getEnv("MIGRAPHX_MLIR_USE_SPECIFIC_OPS") + "\n" +
     "MIGRAPHX_ENABLE_HIP_GEMM_TUNING=" + getEnv("MIGRAPHX_ENABLE_HIP_GEMM_TUNING") + "\n" +
     "MIGRAPHX_ENABLE_GEMM_TUNING=" + getEnv("MIGRAPHX_ENABLE_GEMM_TUNING") + "\n" +
     "MIGRAPHX_ENABLE_CK=" + getEnv("MIGRAPHX_ENABLE_CK") + "\n" +
-    "MIGRAPHX_TUNE_CK=" + getEnv("MIGRAPHX_TUNE_CK");
+    "MIGRAPHX_TUNE_CK=" + getEnv("MIGRAPHX_TUNE_CK") + "\n" +
+    "FP16_QUANTIZE_OPS=" + context->fp16QuantizeOps;
   // Exhaustive tuning searches more kernel candidates (notably for the trunk convolutions) at
   // compile time. It costs minutes per compile, so it is off unless asked for.
   context->useExhaustiveTune =
@@ -521,9 +543,18 @@ struct ComputeHandle {
         if(ctx->useFP16Mode == enabled_t::True || ctx->useFP16Mode == enabled_t::Auto) {
           // With no operator-name list, this MIGraphX API quantizes "all" operations. In
           // particular, it does NOT honor OnnxModelBuilder's named FP32 regions the way TensorRT
-          // does. The non-19x19 transformer guard in createComputeContext therefore keeps
-          // unvalidated spatial shapes in full FP32 instead of claiming mixed-precision safety.
-          migraphx::quantize_fp16(bucketProg);
+          // does. migraphxFP16QuantizeOps narrows the quantization to the listed operator types
+          // (e.g. "convolution,dot"), keeping the RMSNorm reductions and the heads' non-GEMM math
+          // in FP32 - see createComputeContext.
+          if(ctx->fp16QuantizeOps == "all") {
+            migraphx::quantize_fp16(bucketProg);
+          }
+          else {
+            migraphx::quantize_op_names quantizeOps;
+            for(const string& op: Global::split(ctx->fp16QuantizeOps, ','))
+              quantizeOps.add(op);
+            migraphx::quantize_fp16(bucketProg, quantizeOps);
+          }
           usingFP16 = true;
         }
 
@@ -732,7 +763,8 @@ struct ComputeHandle {
       logger->write(
         "MIGraphX backend: compiled model at batch sizes " + bucketList +
         " board " + Global::intToString(ctx->nnXLen) + "x" + Global::intToString(ctx->nnYLen) +
-        " FP16 = " + Global::boolToString(usingFP16));
+        " FP16 = " + Global::boolToString(usingFP16) +
+        (usingFP16 ? " quantizeOps = " + ctx->fp16QuantizeOps : string()));
     }
   }
 

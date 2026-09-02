@@ -47,6 +47,11 @@ OVERRIDE_CONFIG="numSearchThreads=$THREADS,nnMaxBatchSize=$NN_MAX_BATCH_SIZE,req
 if [[ -n "$MIGRAPHX_HOME_DATA_DIR" ]]; then
   OVERRIDE_CONFIG+=",homeDataDir=$MIGRAPHX_HOME_DATA_DIR"
 fi
+# Extra comma-separated config overrides for A/B experiments, e.g.
+# EXTRA_OVERRIDE_CONFIG=migraphxFP16QuantizeOps=convolution,dot
+if [[ -n "${EXTRA_OVERRIDE_CONFIG:-}" ]]; then
+  OVERRIDE_CONFIG+=",$EXTRA_OVERRIDE_CONFIG"
+fi
 
 if [[ -n "${BENCHMARK_LOG:-}" ]]; then
   LOG_FILE="$BENCHMARK_LOG"
