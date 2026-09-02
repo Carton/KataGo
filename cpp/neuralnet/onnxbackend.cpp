@@ -1249,6 +1249,11 @@ std::string NeuralNet::getRuntimeBackendDetail(ConfigParser& cfg) {
   return detail;
 }
 
+std::map<string,string> NeuralNet::getPrecisionFallbackConfig(ConfigParser& cfg) {
+  (void)cfg;
+  return std::map<string,string>();
+}
+
 int NeuralNet::getNumEffectiveDevices(ConfigParser& cfg, const std::vector<int>& gpuIdxByServerThread) {
   // Tolerate a missing onnxProvider rather than requiring it like getBatchPolicy and
   // createComputeContext do: the NNEvaluator constructor calls this even for neural-net-less

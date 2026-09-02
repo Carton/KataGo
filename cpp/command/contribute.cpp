@@ -976,6 +976,46 @@ int MainCmds::contribute(const vector<string>& args) {
         return false;
       }
       if(!success) {
+        //Before dropping all the way to FP32, let the backend retry with a reduced-precision
+        //configuration of its own choosing (e.g. a narrower FP16 quantization scope), which may
+        //pass the same error checks at a fraction of the FP32 cost.
+        const std::map<string,string> fallbackOverrides = NeuralNet::getPrecisionFallbackConfig(*userCfg);
+        if(!fallbackOverrides.empty()) {
+          ConfigParser fallbackCfg(*userCfg);
+          for(const std::pair<const string,string>& entry : fallbackOverrides)
+            fallbackCfg.overrideKey(entry.first, entry.second);
+          logger.write("Trying reduced precision configuration for model " + modelName + " before falling back to FP32");
+          const bool disableFP16 = false;
+          NNEvaluator* nnEvalFallback = Setup::initializeNNEvaluator(
+            modelName,modelFile,modelInfo.sha256,fallbackCfg,logger,rand,expectedConcurrentEvals,
+            NNPos::MAX_BOARD_LEN,NNPos::MAX_BOARD_LEN,Setup::MaxBatchSizeRequest::fromConcurrencyStrict(),defaultRequireExactNNLen,disableFP16,
+            Setup::SETUP_FOR_DISTRIBUTED
+          );
+          bool fallbackFp32BatchSuccess = true;
+          bool fallbackSuccess = Tests::runBackendErrorTest(
+            nnEvalFallback,nnEval32,logger,"19",maxBatchSizeCap,verbose,quickTest,
+            policyOptimismForTest,pdaForTest,nnPolicyTemperatureForTest,
+            fallbackFp32BatchSuccess,referenceFileName
+          );
+          bool fallbackFp32BatchSuccessRect = true;
+          fallbackSuccess = fallbackSuccess && Tests::runBackendErrorTest(
+            nnEvalFallback,nnEval32,logger,"rectangle",maxBatchSizeCap,verbose,quickTest,
+            policyOptimismForTest,pdaForTest,nnPolicyTemperatureForTest,
+            fallbackFp32BatchSuccessRect,referenceFileName
+          );
+          if(fallbackSuccess && fallbackFp32BatchSuccess && fallbackFp32BatchSuccessRect) {
+            logger.write("Reduced precision configuration passed error checks, using it for model " + modelName);
+            delete nnEval;
+            nnEval = nnEvalFallback;
+            success = true;
+          }
+          else {
+            logger.write("Reduced precision configuration also failed error checks");
+            delete nnEvalFallback;
+          }
+        }
+      }
+      if(!success) {
         logger.write("Warning: large FP16 errors on model " + modelName + ", using FP32 instead");
         testAssert(nnEval32 != nnEval);
         delete nnEval;

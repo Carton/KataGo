@@ -75,6 +75,15 @@ namespace NeuralNet {
   // by device-type string, which it reads from the same config keys createComputeContext does.
   int getNumEffectiveDevices(ConfigParser& cfg, const std::vector<int>& gpuIdxByServerThread);
 
+  // Config key overrides describing a reduced-precision fallback configuration that this backend
+  // can offer when a caller's FP16 accuracy checks fail for the current config, or empty if the
+  // only remaining fallback is disabling FP16 entirely. Callers should apply the overrides to a
+  // copy of the config, recreate the evaluator, and re-run their accuracy checks, dropping all
+  // the way to FP16-disabled only if this returns nothing or the retry also fails.
+  // Currently only the MIGraphX backend returns anything: re-quantizing with FP16 limited to
+  // convolution and dot, keeping the norm and head layers in FP32.
+  std::map<std::string, std::string> getPrecisionFallbackConfig(ConfigParser& cfg);
+
   // Model I/O -----------------------------------------------------------------
 
   LoadedModel* loadModelFile(const std::string& file, const std::string& expectedSha256);

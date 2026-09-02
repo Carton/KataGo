@@ -890,6 +890,27 @@ NeuralNet::BatchPolicy NeuralNet::getBatchPolicy(ConfigParser& cfg) {
   return useBatchBuckets ? NeuralNet::BatchPolicy::Dynamic : NeuralNet::BatchPolicy::FixedShape;
 }
 
+std::map<string,string> NeuralNet::getPrecisionFallbackConfig(ConfigParser& cfg) {
+  // Offer a middle tier between whole-graph FP16 and full FP32: re-quantize with FP16 limited
+  // to convolution and dot, which keeps the norm/head layers in FP32 and passes the numeric
+  // gates that whole-graph FP16 can drift past as nets train. Only meaningful when the current
+  // config is the default whole-graph quantization; otherwise a retry would recreate whatever
+  // custom scope the user already chose.
+  if(cfg.getEnabled("migraphxUseFP16") == enabled_t::False)
+    return {};
+  if(!cfg.contains("migraphxFP16QuantizeOps"))
+    return {{"migraphxFP16QuantizeOps", "convolution,dot"}};
+  vector<string> ops;
+  for(const string& rawOp: Global::split(cfg.getString("migraphxFP16QuantizeOps"), ',')) {
+    string op = Global::trim(rawOp);
+    if(!op.empty())
+      ops.push_back(op);
+  }
+  if(ops.empty() || Global::concat(ops, ",") == "all")
+    return {{"migraphxFP16QuantizeOps", "convolution,dot"}};
+  return {};
+}
+
 int NeuralNet::getNumEffectiveDevices(ConfigParser& cfg, const std::vector<int>& gpuIdxByServerThread) {
   (void)cfg;
   std::set<int> distinctDevices(gpuIdxByServerThread.begin(), gpuIdxByServerThread.end());

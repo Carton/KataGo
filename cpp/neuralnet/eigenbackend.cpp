@@ -2641,6 +2641,11 @@ NeuralNet::BatchPolicy NeuralNet::getBatchPolicy(ConfigParser& cfg) {
   return NeuralNet::BatchPolicy::CpuLocal;
 }
 
+std::map<string,string> NeuralNet::getPrecisionFallbackConfig(ConfigParser& cfg) {
+  (void)cfg;
+  return std::map<string,string>();
+}
+
 int NeuralNet::getNumEffectiveDevices(ConfigParser& cfg, const std::vector<int>& gpuIdxByServerThread) {
   // There are no devices to select - the server threads are CPU workers on the one machine - so
   // ignore any gpu/device config keys rather than letting stray ones inflate the count.
