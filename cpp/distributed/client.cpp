@@ -211,7 +211,10 @@ static httplib::Result oneShotDownload(
 ) {
   httplib::Headers headers;
   if(startByte > 0) {
-    headers.insert(std::make_pair("Range", Global::uint64ToString(startByte) + "-" + Global::uint64ToString(endByte)));
+    //Per RFC 7233 the Range header requires an explicit byte-range unit. Servers that
+    //receive a Range header without one treat it as malformed and ignore it, replying
+    //with 200 and the full content, which corrupts resumed downloads.
+    headers.insert(std::make_pair("Range", "bytes=" + Global::uint64ToString(startByte) + "-" + Global::uint64ToString(endByte)));
   }
 
   if(!url.isSSL) {
@@ -1012,13 +1015,37 @@ bool Connection::actuallyDownloadModel(
     double lastTime = timer.getSeconds();
 
     size_t totalDataSize = 0;
+    bool serverIgnoresRange = false;
+
+    //Throw away all partial data so far and begin again from byte 0. Used whenever we cannot
+    //trust that the bytes we have so far are a prefix of the true file, e.g. when a retry got
+    //a response that was not a valid continuation of the ranged request we made.
+    auto restartFromBeginning = [&]() {
+      out.close();
+      FileUtils::open(out,tmpPath,ios::binary);
+      totalDataSize = 0;
+    };
 
     auto fInner = [&](int& innerLoopFailMode) {
-      if(totalDataSize >= modelInfo.bytes)
+      if(totalDataSize > modelInfo.bytes) {
+        innerLoopFailMode = LOOP_PARTIAL_SUCCESS;
+        restartFromBeginning();
+        throw StringError(
+          "Model download received more bytes than the model contains, discarding partial download and restarting from the beginning"
+        );
+      }
+      //If we already learned that the server will not honor Range headers, resuming is not
+      //possible at all, so any partial data must be thrown away and downloaded in one piece.
+      if(serverIgnoresRange && totalDataSize > 0)
+        restartFromBeginning();
+      if(totalDataSize == modelInfo.bytes)
         return;
       const size_t oldTotalDataSize = totalDataSize;
       const size_t startByte = oldTotalDataSize;
       const size_t endByte = modelInfo.bytes-1;
+      const bool requestResume = startByte > 0;
+      if(requestResume)
+        logger->write("Resuming download of model at byte " + Global::uint64ToString(startByte) + " of " + Global::uint64ToString(modelInfo.bytes) + ": " + urlToActuallyUse.originalString);
       const Url proxyToUse = mirrorUseProxy ? proxyUrl : Url();
       httplib::Result response = oneShotDownload(
         logger, urlToActuallyUse, caCertsFile, proxyToUse, startByte, endByte,
@@ -1052,6 +1079,38 @@ bool Connection::actuallyDownloadModel(
         ostringstream outs;
         debugPrintResponse(outs,response);
         throw StringError("Server gave response that was not status code 200 OK or 206 Partial Content\n" + outs.str());
+      }
+
+      if(requestResume && response->status == 200) {
+        //The server ignored our Range header and sent the entire file, so the bytes we just
+        //received are a duplicate of the start of the file appended at the wrong offset rather
+        //than a continuation. Discard them and download in one piece instead.
+        serverIgnoresRange = true;
+        innerLoopFailMode = LOOP_PARTIAL_SUCCESS;
+        restartFromBeginning();
+        throw StringError(
+          "Server ignored the Range header on a resumed download and sent the full file, discarding partial download and restarting from the beginning"
+        );
+      }
+      if(requestResume && response->status == 206) {
+        //If the server says 206, also verify it actually gave us the continuation we asked for
+        //and not some other range or an unsolicited full response.
+        string contentRange;
+        for(const auto& header : response->headers) {
+          if(Global::toLower(header.first) == "content-range")
+            contentRange = header.second;
+        }
+        if(contentRange != "") {
+          const string expectedPrefix = string("bytes ") + Global::uint64ToString(startByte) + "-";
+          if(Global::toLower(contentRange).rfind(expectedPrefix,0) != 0) {
+            innerLoopFailMode = LOOP_PARTIAL_SUCCESS;
+            restartFromBeginning();
+            throw StringError(
+              "Server returned 206 Partial Content with unexpected Content-Range \"" + contentRange +
+              "\", discarding partial download and restarting from the beginning"
+            );
+          }
+        }
       }
 
       if(totalDataSize < modelInfo.bytes)
