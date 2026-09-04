@@ -1107,7 +1107,13 @@ int MainCmds::contribute(const vector<string>& args) {
   double lastPerformanceTime = timer.getSeconds();
   int64_t lastPerformanceNumMoves = numMovesPlayed.load(std::memory_order_relaxed);
   int64_t lastPerformanceNumNNEvals = (int64_t)(selfplayManager->getTotalNumRowsProcessed() + ratingManager->getTotalNumRowsProcessed());
-  auto maybePrintPerformanceUnsynchronized = [&]() {
+  std::mutex performanceMutex;
+  auto maybePrintPerformance = [&]() {
+    // Task loops normally call this while fetching and queueing work. However, once all game
+    // slots and the task queue are full, a task loop can block in waitPush for an entire game.
+    // Serialize the counters so the independent stop-monitor loop below can keep honoring
+    // reportPerformanceEvery even during that steady-state queue saturation.
+    std::lock_guard<std::mutex> lock(performanceMutex);
     double now = timer.getSeconds();
     //At most every minute, report performance
     if(now >= lastPerformanceTime + reportPerformanceEvery) {
@@ -1187,7 +1193,7 @@ int MainCmds::contribute(const vector<string>& args) {
       PriorityLock taskLock(taskLoopMutex);
       taskLock.lockLowPriority();
 
-      maybePrintPerformanceUnsynchronized();
+      maybePrintPerformance();
       if(shouldStopGracefullyFunc())
         break;
 
@@ -1356,7 +1362,7 @@ int MainCmds::contribute(const vector<string>& args) {
           freeGameTask(gameTask);
           break;
         }
-        maybePrintPerformanceUnsynchronized();
+        maybePrintPerformance();
       }
 
       anyTaskSuccessfullyParsedYet = true;
@@ -1371,6 +1377,7 @@ int MainCmds::contribute(const vector<string>& args) {
   //a stop is detected trigger everything else to quit.
   auto stopGracefullyLoop = [&]() {
     while(true) {
+      maybePrintPerformance();
       if(shouldStopGracefullyFunc())
         break;
       std::this_thread::sleep_for(std::chrono::duration<double>(2.0));
@@ -1500,7 +1507,7 @@ int MainCmds::contribute(const vector<string>& args) {
   //Start second loop to be responsive to stop immediately indications, while we have stuff exit
   std::thread stopThread(stopLoop);
 
-  maybePrintPerformanceUnsynchronized();
+  maybePrintPerformance();
   if(shouldPause->get())
     logger.write("Beginning shutdown (paused)");
   else
