@@ -393,19 +393,23 @@ struct ComputeHandle {
     if(useBuckets) {
       static const int kKnee = 64;   // geometric below, linear above
       static const int kStep = 32;   // linear step; coarse to bound the program count
-      for(int b = 8; b <= std::min(maxBatchSize, kKnee); b *= 2)
+      // Do not compile shapes below 10. On gfx1151, FP16 programs at batch 2/4/6/8
+      // all exceeded KataGo's cross-batch consistency tolerances, while a ladder starting at
+      // 10 passed the full 2,856-position batching test. Correctness takes priority over the
+      // modest padding saved by an 8-row bucket.
+      if(maxBatchSize >= 10)
+        sizes.push_back(10);
+      for(int b = 16; b <= std::min(maxBatchSize, kKnee); b *= 2)
         sizes.push_back(b);
       // Small self-play clients commonly cap concurrency around 20 and produce batches clustered
       // near 10-12. Without this rung, batch 9-12 pads to 16. Restrict it to small caps so large
       // training configurations do not pay for another full model copy they are unlikely to use.
       if(maxBatchSize > 12 && maxBatchSize <= 32)
         sizes.push_back(12);
-      // At these small caps, using 8 as the floor makes FP16 kernel selection differ enough from
-      // the max shape to exceed KataGo's batching-consistency tolerance on ownership. A floor at
-      // half the cap remains efficient for short batches while keeping cross-shape drift bounded.
+      // Add a rung near half the cap so requests do not jump directly from 12 or 16 to the cap.
+      // Clamp it to the validated floor above.
       if(maxBatchSize > 16 && maxBatchSize <= 32) {
-        sizes.erase(std::remove(sizes.begin(), sizes.end(), 8), sizes.end());
-        sizes.push_back(maxBatchSize / 2);
+        sizes.push_back(std::max(10, maxBatchSize / 2));
       }
       for(int b = kKnee + kStep; b < maxBatchSize; b += kStep)
         sizes.push_back(b);
