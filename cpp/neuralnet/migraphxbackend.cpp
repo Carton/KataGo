@@ -37,34 +37,13 @@ using namespace std;
 // decode below is the same decode the TensorRT backend does, and the two backends agree
 // numerically up to precision.
 //
-// Two MIGraphX specifics drive the design here:
+// MIGraphX programs use static input shapes. To avoid evaluating every short MCTS request at the
+// maximum batch size, this backend compiles a small ladder of batch shapes and dispatches to the
+// smallest one that fits. Each program owns a compiled copy of the weights, while all programs
+// share the same preallocated I/O buffers.
 //
-// 1. MIGraphX compiles for one static shape, and there is no TensorRT-style optimization profile
-//    with a dynamic batch dimension. A single program compiled at maxBatchSize therefore has to
-//    zero-pad every short batch, and that padding is expensive: measured on MI325X at 3200 visits,
-//    compiling at maxBatchSize instead of near the actual batch size costs 1.68x at 192 threads
-//    and 1.53x at 160 (5 interleaved trials per point, sd <= 0.7%). The search's mean batch is
-//    ~89 while maxBatchSize is 192, i.e. under half the compute is useful.
-//
-//    So we compile a small set of BUCKETS and dispatch each eval to the smallest bucket that fits.
-//    Three measurements shaped this:
-//      - MIGraphX 2.15's dynamic-batch path is unusable: the graph parses with dynamic dims
-//        propagated correctly, then the GPU compile aborts in shape.cpp with
-//        "lens() called on a dynamic shape". Buckets are the only option available.
-//      - Per-slot throughput is FLAT across compiled shapes (4411 vs 4478 inf/s at bs=96 vs 192,
-//        a 1.5% difference), so the entire win comes from not computing padding rows and the
-//        buckets do not need to be finely spaced.
-//      - Batch sizes are not uniformly distributed; MCTS batches cluster near full. Bucket
-//        spacing is therefore geometric, which bounds worst-case padding to <2x while keeping
-//        the bucket count (and so the compile time and weight memory) small.
-//
-//    Cost: each compiled program bakes in its own copy of the weights (~100MB FP16 for
-//    b18c384nbt). The I/O buffers are NOT duplicated - see the note in ComputeHandle.
-//
-// 2. Manual device buffers (set_offload_copy(false)). With offload copy MIGraphX would allocate
-//    and copy every input and output on each eval; instead we hipMalloc each parameter once and
-//    hand MIGraphX raw device pointers, so the steady-state eval does only the H2D copies of the
-//    inputs that actually changed and the D2H copies of the outputs.
+// Device transfers are also explicit: set_offload_copy(false) lets the backend allocate and bind
+// stable HIP buffers once, leaving only the required H2D and D2H copies on the steady-state path.
 
 static void checkHipError(const hipError_t status, const char* opName, const char* file, const char* func, int line) {
   if(status != hipSuccess)
@@ -122,9 +101,9 @@ ComputeContext* NeuralNet::createComputeContext(
     NeuralNet::getModelDesc(loadedModel).hasAnyTransformerBlocks();
   // The current MIGraphX FP16 path quantizes the whole parsed graph. Unlike TensorRT, MIGraphX's
   // public quantization API cannot pin the emitter's named RMSNorm/head regions to FP32; it can
-  // only select operator TYPES. On gfx1151 this is inside KataGo's gate at 19x19, but a true 9x9
-  // NN buffer exceeds the winrate gate slightly and 13x13 has almost no margin. Do not silently
-  // extend the validated 19x19 result to other static spatial shapes for transformer models.
+  // only select operator TYPES. Whole-graph FP16 has passed the contribute error gate at 19x19,
+  // but smaller static transformer shapes have not shown sufficient margin. Do not silently extend
+  // the validated result to other spatial shapes.
   //
   // The opt-in is deliberately explicit. It is useful for the correctness suite and for a future
   // MIGraphX/rocMLIR combination that has independently passed the small-buffer gates. Convnets
@@ -186,10 +165,8 @@ ComputeContext* NeuralNet::createComputeContext(
   // compile time. It costs minutes per compile, so it is off unless asked for.
   context->useExhaustiveTune =
     cfg.contains("migraphxExhaustiveTune") ? cfg.getBool("migraphxExhaustiveTune") : false;
-  // Persist compiled programs to disk. Bucketing compiles one program per bucket at startup, which
-  // costs initialization time rather than throughput, but on a MIGraphX build without rocMLIR every
-  // conv and GEMM falls back to MIOpen/rocBLAS JIT and that cost becomes severe. Caching makes it a
-  // one-time cost per machine: measured on MI325X, a 38.5s compile reloads in 1.1s.
+  // Persist compiled programs to disk. Bucketing compiles one program per bucket at startup, so
+  // caching can turn a substantial repeated compilation cost into a one-time cost per machine.
   //
   // Default OFF because the cache is large - roughly 160MB per bucket, so a full ladder exceeds a
   // gigabyte per (model, board size, precision) combination, and that should not land in a user's
@@ -267,7 +244,11 @@ static string programCachePath(
 ) {
   char onnxHash[65];
   char compilerEnvHash[65];
-  SHA2::get256(onnxBytes.c_str(), onnxHash);
+  // ONNX is a binary protobuf and normally contains embedded NUL bytes. Hash the full byte
+  // sequence rather than using the NUL-terminated string overload, or unrelated graphs can map
+  // to the same cache entry and silently run with the wrong weights.
+  SHA2::get256(
+    reinterpret_cast<const uint8_t*>(onnxBytes.data()), onnxBytes.size(), onnxHash);
   SHA2::get256(compilerEnvSignature.c_str(), compilerEnvHash);
   string key = Global::strprintf(
     "%s-bs%d-%s-%s-env%s-%s-mgx%d%d%d.%s-salt%d",
@@ -309,6 +290,49 @@ static void saveProgramCache(const migraphx::program& prog, const string& path, 
   }
 }
 
+static bool hasContiguousStrides(const migraphx::shape& shape) {
+  const vector<size_t> lens = shape.lengths();
+  const vector<size_t> strides = shape.strides();
+  if(strides.size() != lens.size())
+    return false;
+  size_t expected = 1;
+  for(size_t i = lens.size(); i-- > 0;) {
+    if(lens[i] != 1 && strides[i] != expected)
+      return false;
+    expected *= lens[i];
+  }
+  return true;
+}
+
+// True for a packed tensor whose logical axes have merely been permuted in memory. This excludes
+// broadcast, overlapping, and padded layouts: copying shape.elements() values to the host is only
+// sufficient for a packed permutation.
+static bool hasDensePermutationStrides(const migraphx::shape& shape) {
+  const vector<size_t> lens = shape.lengths();
+  const vector<size_t> strides = shape.strides();
+  if(strides.size() != lens.size())
+    return false;
+  vector<pair<size_t,size_t>> dimensions;
+  for(size_t i = 0; i < lens.size(); i++) {
+    if(lens[i] > 1)
+      dimensions.emplace_back(strides[i], lens[i]);
+  }
+  std::sort(dimensions.begin(), dimensions.end());
+  size_t expected = 1;
+  for(const pair<size_t,size_t>& dimension: dimensions) {
+    if(dimension.first != expected)
+      return false;
+    expected *= dimension.second;
+  }
+  return true;
+}
+
+static bool isGraphIOParameter(const string& name) {
+  return
+    name == "InputMask" || name == "InputSpatial" || name == "InputGlobal" ||
+    name == "InputMeta" || name.rfind("main:#output_", 0) == 0;
+}
+
 struct ComputeHandle {
   ComputeContext* ctx;
 
@@ -322,11 +346,6 @@ struct ComputeHandle {
   // would not order correctly against MIGraphX, which runs on its own internal stream.
   hipStream_t stream;
 
-  // hipGraph capture was prototyped and set aside. This path is GPU-bound, not launch-bound:
-  // instrumenting the eval measured 10.294 ms blocked in hipStreamSynchronize against 0.028 ms
-  // of host-side output decode per batch (avgRows 60.8), i.e. the host is 0.3% of the time.
-  // Collapsing the ~12 driver calls per eval into one graph launch cannot beat that 0.3%.
-  //
   // One compiled program per bucket, ascending by batch size. Each carries its own
   // program_parameters because the parameter shapes differ per bucket.
   struct Bucket {
@@ -366,35 +385,9 @@ struct ComputeHandle {
       "MIGraphX backend: batch size %d exceeds maxBatchSize %d", batchSize, maxBatchSize));
   }
 
-  // Hybrid ladder: geometric (8,16,32,64) below the knee, then linear steps of 32 up to
-  // maxBatchSize.
-  //
-  // Geometric spacing bounds worst-case padding by the RATIO between adjacent buckets, which is
-  // the right property for SMALL batches: a batch of 5 padding to 8 wastes a few rows, while
-  // uniform spacing would pad it to 32. But a ratio bound is scale-free, and above ~64 a 2x ratio
-  // means an absolute gap of 64+ rows, which is where the real waste lives.
-  //
-  // Two measurements drove this. First, throughput appeared to be governed by fill alone: padded
-  // rows/s measured constant at ~2240 across compiled shapes (2194-2266 for bs 64/96/128/192 on
-  // b11c768h12nbt3tflrs-fson-silu), so nnEvals/s = paddedRowsPerSec * (avgBatch / bucket).
-  //
-  // That is too strong, and the counterexample matters for anyone retuning this ladder: the
-  // constant was taken on ONE net over shapes >= 64. On b18c384 at 64 threads the per-row rate is
-  // 255/254/204 rows/s for shapes 16/24/32 - a ~20% step between 24 and 32 - while fill moves only
-  // 0.980 -> 0.971. Fill cannot produce a 20% change from a 0.9% difference, so some compiled
-  // shapes really are cheaper per row than others, presumably via convolution algorithm selection.
-  // Rung placement is thus an open question, not a solved one: rungs currently sit on round
-  // numbers because fit was believed to be all that mattered.
-  //
-  // Second, a purely geometric ladder halving
-  // DOWN from maxBatchSize=192 yields {12,24,48,96,192} - integer division never lands on 128 or
-  // 64 - so a batch of ~111 (the measured mean at 192 threads) padded all the way to 192, a fill
-  // of 58%. That single gap was this backend's only remaining loss to the ROCm backend.
-  //
-  // Anchoring the geometric part at fixed powers of two and stepping linearly above the knee
-  // keeps the ladder on round shapes and puts a rung near wherever the search's batch actually
-  // lands. Cost is bounded: each rung is one more compiled program with its own copy of the
-  // weights, so the step is kept coarse (32) rather than tracking the distribution exactly.
+  // Use geometric spacing for small batches, where bounding the padding ratio matters, and linear
+  // spacing above 64, where a geometric ladder would leave large absolute gaps. Each extra rung
+  // duplicates compiled weights, so the large-batch step is deliberately coarse.
   static vector<int> bucketSizesFor(int maxBatchSize, bool useBuckets) {
     vector<int> sizes;
     if(useBuckets) {
@@ -450,6 +443,7 @@ struct ComputeHandle {
     buildParams.nnYLen = ctx->nnYLen;
     buildParams.requireExactNNLen = requireExactNNLen;
     buildParams.transformerNHWC = ctx->transformerNHWC;
+    buildParams.fuseSwiGLUProjections = true;
     buildParams.scale8Applied = loadedModel->scale8Applied;
     OnnxModelBuilder::Result onnxResult = OnnxModelBuilder::build(desc, buildParams, logger);
     const string& onnxBytes = onnxResult.serializedModel;
@@ -614,35 +608,17 @@ struct ComputeHandle {
       // NCHW: the policy plane comes back permuted with no error anywhere. Outputs with H=W=1 or
       // a single channel are unaffected, which is why such a bug looks like "only policy is
       // wrong". Fail loudly instead; the fix is to de-permute on the host, not to ignore this.
-      {
+      if(!hasContiguousStrides(s)) {
         vector<size_t> lens = s.lengths();
         vector<size_t> strides = s.strides();
-        if(strides.size() == lens.size()) {
-          size_t expected = 1;
-          bool contiguous = true;
-          for(size_t i = lens.size(); i-- > 0;) {
-            if(lens[i] != 1 && strides[i] != expected)
-              contiguous = false;
-            expected *= lens[i];
-          }
-          if(!contiguous) {
-            if(name != "main:#output_1" || lens.size() != 4) {
-              string got, want;
-              size_t e = 1;
-              vector<size_t> exp(lens.size(), 1);
-              for(size_t i = lens.size(); i-- > 0;) { exp[i] = e; e *= lens[i]; }
-              for(size_t i = 0; i < lens.size(); i++) {
-                got += (i ? "," : "") + Global::uint64ToString((uint64_t)strides[i]);
-                want += (i ? "," : "") + Global::uint64ToString((uint64_t)exp[i]);
-              }
-              throw StringError(
-                "MIGraphX backend: parameter " + name + " is not contiguous (strides {" + got +
-                "}, contiguous would be {" + want + "}). MIGraphX folded a layout change into this "
-                "buffer instead of materialising it, so a plain byte copy would silently permute the "
-                "data. Emit a Reshape on this output so the compiler cannot fold the layout change "
-                "into its strides, or de-permute in getOutput using the strides above.");
-            }
-          }
+        if(name != "main:#output_1" || lens.size() != 4 || !hasDensePermutationStrides(s)) {
+          string got;
+          for(size_t i = 0; i < strides.size(); i++)
+            got += (i ? "," : "") + Global::uint64ToString((uint64_t)strides[i]);
+          throw StringError(
+            "MIGraphX backend: parameter " + name + " has unsupported non-contiguous strides {" +
+            got + "}. Only a packed axis permutation of the rank-4 policy output can be "
+            "materialized safely by this backend.");
         }
       }
 
@@ -683,10 +659,42 @@ struct ComputeHandle {
             "MIGraphX backend: bucket " + Global::intToString(bucket.batchSize) +
             " has parameter " + name + " that the max bucket does not");
 
+        if(isGraphIOParameter(name)) {
+          if(s.type() != migraphx_shape_float_type)
+            throw StringError(
+              "MIGraphX backend: parameter " + name + " is not float32 at the program boundary");
+
+          const vector<size_t> lens = s.lengths();
+          const vector<size_t> maxLens = paramShapes[name.c_str()].lengths();
+          bool compatible =
+            !lens.empty() && lens.size() == maxLens.size() &&
+            lens[0] == (size_t)bucket.batchSize && maxLens[0] == (size_t)maxBatchSize;
+          for(size_t i = 1; compatible && i < lens.size(); i++)
+            compatible = lens[i] == maxLens[i];
+          if(!compatible)
+            throw StringError(
+              "MIGraphX backend: parameter " + name + " changes shape between batch buckets");
+
+          if(!hasContiguousStrides(s)) {
+            if(name != "main:#output_1" || lens.size() != 4 || !hasDensePermutationStrides(s))
+              throw StringError(
+                "MIGraphX backend: parameter " + name +
+                " has an unsupported non-contiguous layout in batch bucket " +
+                Global::intToString(bucket.batchSize));
+          }
+        }
+
         void* devPtr = it->second;
         if(s.bytes() > bufferBytes.at(name)) {
           // Scratch can legitimately be larger for a smaller batch (different kernel choices), so
           // give this bucket its own allocation rather than overrunning the shared one.
+          // No graph input or output may take this path: getOutput deliberately copies through the
+          // shared buffers by name, so accepting a larger private I/O buffer would silently bind
+          // the program and the copy operations to different addresses.
+          if(name != "main:scratch")
+            throw StringError(
+              "MIGraphX backend: non-scratch parameter " + name + " for batch bucket " +
+              Global::intToString(bucket.batchSize) + " requires more storage than the max bucket");
           HIP_ERR("ComputeHandle", hipMalloc(&devPtr, s.bytes()));
           HIP_ERR("ComputeHandle", hipMemset(devPtr, 0, s.bytes()));
           string ownName = name + "#bucket" + Global::uint64ToString((uint64_t)bi);
@@ -696,14 +704,7 @@ struct ComputeHandle {
         if(name == "main:#output_1") {
           vector<size_t> lens = s.lengths();
           vector<size_t> strides = s.strides();
-          size_t expected = 1;
-          bool contiguous = true;
-          for(size_t i = lens.size(); i-- > 0;) {
-            if(lens[i] != 1 && strides[i] != expected)
-              contiguous = false;
-            expected *= lens[i];
-          }
-          if(!contiguous) {
+          if(!hasContiguousStrides(s)) {
             if(lens.size() != 4)
               throw StringError("MIGraphX backend: strided OutputPolicy is not rank 4");
             bucket.policyOutputIsStrided = true;
@@ -928,9 +929,7 @@ struct InputBuffers {
   size_t scoreValueResultBufferBytes;
   size_t ownershipResultBufferBytes;
 
-  // Host staging buffers. Allocated as pinned memory so the H2D/D2H copies run on the DMA engines
-  // rather than through a pageable-memory bounce buffer; at MCTS batch sizes these copies are
-  // frequent enough that the difference is measurable.
+  // Pinned host staging lets asynchronous H2D/D2H copies avoid a pageable-memory bounce buffer.
   float* maskInputs;
   float* spatialInputs;
   float* globalInputs;
@@ -1059,7 +1058,8 @@ void NeuralNet::getOutput(
     float* rowMaskInput = &inputBuffers->maskInputs[inputBuffers->singleMaskElts * nIdx];
     float* rowSpatialInput = &inputBuffers->spatialInputs[inputBuffers->singleInputElts * nIdx];
     float* rowGlobalInput = &inputBuffers->globalInputs[inputBuffers->singleInputGlobalElts * nIdx];
-    float* rowMetaInput = &inputBuffers->metaInputs[inputBuffers->singleInputMetaElts * nIdx];
+    float* rowMetaInput = numMetaFeatures > 0 ?
+      inputBuffers->metaInputs + inputBuffers->singleInputMetaElts * nIdx : nullptr;
 
     const float* rowGlobal = inputBufs[nIdx]->rowGlobalBuf.data();
     const float* rowSpatial = inputBufs[nIdx]->rowSpatialBuf.data();
@@ -1103,21 +1103,10 @@ void NeuralNet::getOutput(
   // Give every padding row a fully on-board mask (all ones) so maskSum == H*W. The rows then
   // compute finite values from zero spatial input and are discarded.
   //
-  // This did NOT fix the transformer policy discrepancy: changing the padding mask left the
-  // singleton and multi-row results bit-identical. That rules out contamination from the padding
-  // rows, but both paths still execute the same larger static program, so it does not rule out a
-  // compiler/kernel choice that depends on the compiled batch shape. This guard still matters for
-  // the MCTS path, where short batches are real. Re-padded on every call rather than cached: a
-  // larger batch overwrites this region with real
-  // data, so a later smaller batch would otherwise inherit stale rows. With bucketing this is
-  // doubly true, since consecutive evals may run different-sized programs over the same buffers.
-  // The copy is one contiguous memcpy of (shapeBatchSize-batchSize) mask rows and is negligible
-  // next to the forward pass.
+  // Re-pad on every call because a preceding larger request may have overwritten these rows.
   hipStream_t stream = gpuHandle->stream;
 
-  // Dispatch to the smallest compiled bucket that fits, and pad only up to THAT bucket rather
-  // than up to maxBatchSize. This is the whole point of bucketing: at 192 threads the search's
-  // mean batch is ~89, so a single maxBatchSize program spends over half its compute on padding.
+  // Dispatch to the smallest compiled bucket that fits, and pad only to that bucket.
   const ComputeHandle::Bucket& bucket = gpuHandle->bucketFor(batchSize);
   const int shapeBatchSize = bucket.batchSize;
 

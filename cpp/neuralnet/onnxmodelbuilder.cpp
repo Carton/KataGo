@@ -176,6 +176,7 @@ struct Builder {
   int nnYLen;
   bool requireExactNNLen;
   bool transformerNHWC;  // run the trunk block stack channel-last (NHWC) vs NCHW
+  bool fuseSwiGLUProjections;
 
   // Mask-derived feature tensor names (computed once, reused by every gpool). Empty if exact.
   string maskSumName;    // [N,1,1,1] sum of mask over H,W  (only when !exact)
@@ -726,6 +727,17 @@ struct Builder {
       throw StringError("OnnxModelBuilder: non-SwiGLU transformer FFN not supported");
     string xn = transformerRMSNormNhwc(inNhwc, ffn.preLN);        // [N,H,W,C]
 
+    if(!fuseSwiGLUProjections) {
+      string a = projMatMulNhwc(xn, ffn.linear1);     // [N,H,W,ffnC]
+      string g = projMatMulNhwc(xn, ffn.linearGate);  // [N,H,W,ffnC]
+      string sig = addNode("Sigmoid", {a}, uniq(ffn.name + "/silu/sig"), ffn.name + "/silu/sig");
+      string silu = addNode("Mul", {a, sig}, uniq(ffn.name + "/silu"), ffn.name + "/silu");
+      string gated = addNode("Mul", {silu, g}, uniq(ffn.name + "/swiglu"), ffn.name + "/swiglu");
+      string outNhwc = projMatMulNhwc(gated, ffn.linear2);  // [N,H,W,C]
+      string maskedNhwc = applyMaskNhwc(outNhwc, ffn.name + "/out");
+      return addNode("Add", {inNhwc, maskedNhwc}, uniq(ffn.name), ffn.name);  // residual, NHWC
+    }
+
     // linear1 and linearGate both read xn and differ only in weights, so they are one matmul with
     // the two weight matrices concatenated along the output axis. PR #1239 fuses these too, but
     // only via CUTLASS under `#if defined(KATAGO_GPU_CUDA)`, so on CDNA its FFN stays unfused.
@@ -768,6 +780,17 @@ struct Builder {
     if(!ffn.useSwiGLU)
       throw StringError("OnnxModelBuilder: non-SwiGLU transformer FFN not supported");
     string xn = transformerRMSNorm(input, ffn.preLN, maskName);
+
+    if(!fuseSwiGLUProjections) {
+      string a = projConv(xn, ffn.linear1);     // [N, ffnC, H, W]
+      string g = projConv(xn, ffn.linearGate);  // [N, ffnC, H, W]
+      string sig = addNode("Sigmoid", {a}, uniq(ffn.name + "/silu/sig"), ffn.name + "/silu/sig");
+      string silu = addNode("Mul", {a, sig}, uniq(ffn.name + "/silu"), ffn.name + "/silu");
+      string gated = addNode("Mul", {silu, g}, uniq(ffn.name + "/swiglu"), ffn.name + "/swiglu");
+      string out = projConv(gated, ffn.linear2); // [N, C, H, W]
+      string masked = applyMask(out, maskName, ffn.name + "/out");
+      return addNode("Add", {input, masked}, uniq(ffn.name), ffn.name);
+    }
 
     // Same fusion as the NHWC path, expressed as one 1x1 conv over 2*ffnC output channels.
     int inC = ffn.linear1.inChannels, ffnC = ffn.linear1.outChannels;
@@ -1067,6 +1090,7 @@ BuildParams::BuildParams()
     nnYLen(0),
     requireExactNNLen(false),
     transformerNHWC(false),
+    fuseSwiGLUProjections(false),
     scale8Applied(false)
 {}
 
@@ -1157,6 +1181,7 @@ Result build(
   b.nnYLen = nnYLen;
   b.requireExactNNLen = requireExactNNLen;
   b.transformerNHWC = transformerNHWC;
+  b.fuseSwiGLUProjections = buildParams.fuseSwiGLUProjections;
 
   // ---- Inputs (NCHW, dynamic batch) ----
   auto addInput = [&](const string& name, int channels) {
@@ -1331,38 +1356,12 @@ Result build(
 
     // Outputs
     auto markOutput = [&](const string& tensorName, const string& outName, int channels, bool spatial) {
-      // Rename so the graph output has the exact expected name.
-      //
-      // Identity for most outputs, but a RESHAPE when the output is both multi-channel and
-      // spatial. That case is the transformer NHWC policy bug: the trunk emits a trailing
-      // tonchw Transpose, and MIGraphX folds it into this parameter's STRIDES instead of
-      // materialising it. The shape stays {N,C,H,W} but the strides become channel-last
-      // ({722,1,38,2} for {N,2,19,19}), and a backend that allocates from lengths() and
-      // byte-copies the result reads the policy plane permuted, with nothing raising an error.
-      //
-      // A Reshape makes the required logical output shape explicit. MIGraphX may still preserve
-      // the channel-last physical strides after compilation, so backends must either honor the
-      // returned strides or materialize a contiguous NCHW result before decoding it.
-      //
-      // Only C>1 AND spatial can be affected: a transpose is observable in the layout only when
-      // the tensor has both multiple channels and multiple spatial positions. Value/ScoreValue/
-      // PolicyPass have H=W=1 and Ownership has C=1, so their NCHW and NHWC layouts coincide -
-      // which is precisely why only the policy head ever corrupted.
-      const bool needsContiguous = spatial && channels > 1;
+      // Rename via Identity so the graph output has the exact expected name. Backends are
+      // responsible for honoring any non-contiguous strides their compiler assigns to it.
       onnx::NodeProto* node = graph->add_node();
-      if(needsContiguous) {
-        vector<int64_t> outShape = {-1, (int64_t)channels, (int64_t)nnYLen, (int64_t)nnXLen};
-        string shapeName = b.addInt64Initializer(outName + "/contigshape", outShape);
-        node->set_op_type("Reshape");
-        node->set_name(outName + "/out");
-        node->add_input(tensorName);
-        node->add_input(shapeName);
-      }
-      else {
-        node->set_op_type("Identity");
-        node->set_name(outName + "/out");
-        node->add_input(tensorName);
-      }
+      node->set_op_type("Identity");
+      node->set_name(outName + "/out");
+      node->add_input(tensorName);
       node->add_output(outName);
       onnx::ValueInfoProto* vi = graph->add_output();
       vi->set_name(outName);

@@ -33,6 +33,11 @@ namespace OnnxModelBuilder {
     // Run the trunk block stack channel-last. Only meaningful for models with transformer blocks;
     // build() normalizes it to false for any other model, including in the recorded metadata.
     bool transformerNHWC;
+    // Emit the two SwiGLU input projections as one wider MatMul/Conv followed by Split. This is a
+    // semantically equivalent code-generation hint used by backends whose graph compiler does not
+    // reliably discover the fusion itself. It does not change the graph's runtime contract and is
+    // therefore intentionally not part of the serialized compatibility metadata.
+    bool fuseSwiGLUProjections;
     // Whether ModelDesc::applyScale8ToReduceActivations() was applied to the weights before emitting.
     // The compensation for it lives in postProcessParams.outputScaleMultiplier, which is recorded
     // already transformed, so this is only reported, never re-applied.

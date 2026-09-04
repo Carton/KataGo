@@ -911,7 +911,7 @@ elseif(USE_BACKEND STREQUAL "ROCM")
   )
 
 elseif(USE_BACKEND STREQUAL "")
-  message(WARNING "${ColorBoldRed}WARNING: Using dummy neural net backend, intended for non-neural-net testing only, will fail on any code path requiring a neural net. To use neural net, specify -DUSE_BACKEND=CUDA or -DUSE_BACKEND=TENSORRT or -DUSE_BACKEND=OPENCL or -DUSE_BACKEND=EIGEN or -DUSE_BACKEND=ONNX or -DUSE_BACKEND=ROCM to compile with the respective backend.${ColorReset}")
+  message(WARNING "${ColorBoldRed}WARNING: Using dummy neural net backend, intended for non-neural-net testing only, will fail on any code path requiring a neural net. To use neural net, specify -DUSE_BACKEND=CUDA or -DUSE_BACKEND=TENSORRT or -DUSE_BACKEND=OPENCL or -DUSE_BACKEND=EIGEN or -DUSE_BACKEND=ONNX or -DUSE_BACKEND=ROCM or -DUSE_BACKEND=MIGRAPHX to compile with the respective backend.${ColorReset}")
   set(NEURALNET_BACKEND_SOURCES neuralnet/dummybackend.cpp)
 else()
   message(FATAL_ERROR "Unrecognized backend: " ${USE_BACKEND})
@@ -1226,6 +1226,10 @@ elseif(USE_BACKEND STREQUAL "TENSORRT")
 elseif(USE_BACKEND STREQUAL "MIGRAPHX")
   target_compile_definitions(katago PRIVATE USE_MIGRAPHX_BACKEND)
 
+  if(NOT CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    message(FATAL_ERROR "${ColorBoldRed} The MIGraphX backend currently supports Linux only. ${ColorReset}")
+  endif()
+
   # ROCm ships MIGraphX and HIP under the same prefix. ROCM_PATH supports side-by-side or
   # non-default installations; the native backend is currently Linux-only.
   if(NOT DEFINED ROCM_PATH)
@@ -1256,7 +1260,7 @@ elseif(USE_BACKEND STREQUAL "MIGRAPHX")
   target_sources(katago PRIVATE ${ONNX_PROTO_SRCS} neuralnet/onnxmodelbuilder.cpp)
   target_include_directories(katago SYSTEM PRIVATE ${CMAKE_CURRENT_BINARY_DIR} ${Protobuf_INCLUDE_DIRS} ${MIGRAPHX_INCLUDE_DIR})
 
-  find_library(PROTOBUF_STATIC_LIBRARY NAMES libprotobuf.a HINTS ${Protobuf_LIBRARY_DIRS} /usr/lib/x86_64-linux-gnu)
+  find_library(PROTOBUF_STATIC_LIBRARY NAMES libprotobuf.a HINTS ${Protobuf_LIBRARY_DIRS})
   if(NOT PROTOBUF_STATIC_LIBRARY)
     message(FATAL_ERROR "${ColorBoldRed} libprotobuf.a (static) was NOT found; MIGraphX requires it to avoid a protobuf symbol collision. ${ColorReset}")
   endif()
