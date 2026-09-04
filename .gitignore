@@ -99,3 +99,4 @@ cpp/KataGoSwift.*
 cpp/include/KataGoSwift/KataGoSwift-swift.h
 cpp/external/katagocoreml/proto/
 katago_contribute_rocmcap_local/
+contrib/
