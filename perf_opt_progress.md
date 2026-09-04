@@ -1017,8 +1017,9 @@ quick 模式 = 固定种子 30% 子采样（669/2247 局面，确定性可复现
 | FP32（各网络） | 0x | 0x（batched ≤0.0004x） | — |
 
 追加口径：s11341M 全量 2247 局面 = 0.969x（99% 组）/ **0.993x（max 组，winrate max 4.97% vs
-限 5.0%）**，通过但裕量耗尽；s11341M quick batch6（= contribute 内建门的确切口径，cap=min(7,1+10/2)）
-= 0.883x，当前仍能过客户端门。结论：**裕量是逐网络性质，且随训练代际漂移**——同一 run 一代内
+限 5.0%）**，通过但裕量耗尽。早期记录的 quick batch6 = 0.883x 不是生产静态 batch-10 的
+判定数值；后续端到端复验确认 contribute 虽以 cap6 分组，实际 forward 仍补到 batch 10，因而
+以 quick batch-10 的 1.02x 触发回退。结论：**裕量是逐网络性质，且随训练代际漂移**——同一 run 一代内
 MIGraphX 0.872x→1.02x，而官方只 0.194x→0.219x（几乎不动）。漂移敏感度是我们全图 FP16 的性质
 （norm/heads 半精度放大权重尺度漂移），不是网络本身；官方靠寄存器级 FP32 norm/heads 天然吸收。
 CNN（b60c320）两者几乎持平（1.2x），佐证裕量差异来自 transformer 的 norm/heads 量化而非引擎。
@@ -1088,3 +1089,103 @@ contribute 的 max-batch 日志；BUILD_DISTRIBUTED=1）：
 - 产出物：worktree 补丁未提交（setup.cpp + contribute.cpp，共 6 行改动）；运行日志
   /tmp/katago-rocmcap-run.log；base dir `katago_contribute_rocmcap_local/`；
   server 白名单新增 `92ee95c0...-dirty-rocm`。
+
+## MIGraphX 精度范围细分：C7 安全高速回退（2026-09-04）
+
+### 29X 与 400 的直接原因
+
+正式 s11341M contribute 日志不是在跑之前测得 ~400 的 `all` 程序：全图 FP16 的 quick b10
+门为 1.02x，客户端随即自动改用旧回退 `convolution,dot`。该日志在 rating 网络加入前有 117 个
+训练窗口、总计 9,706,548 eval / 33,669.4 秒，加权 **288.29 nn/s**（窗口 rate 样本标准差
+1.83）。所以 29X 与旧 mixed 的离线 286.35 完全闭合；后段 ~19X 是 rating evaluator 加入后的
+混合负载，不能当同一口径。宿主机核验 PID 1264151 正是正式 ROCm `katago contribute`，状态
+`T/Tl`（stopped）；DRM fdinfo 仅有 **668 KiB resident VRAM**、**712,720 KiB resident GTT**。
+`rocm-smi` KFD 表显示的约 721 MB 是集显统一内存/GTT 口径，并非 721 MB 离散 VRAM。local 客户端
+退出后该暂停进程仍在而 GPU use=0%，排除计算污染。
+
+### 算子拆分与决定性负例
+
+按真实 s11341M MIGraphX 图逐类试验。C1 先把 layout/view 算子接回 FP16 岛；再分别加入 add、mul、
+softmax、sigmoid。quick 19x19（固定 669 局面）结果：
+
+| 候选 | 相对 C1 增量 | 99% / 最差 max | 结论 |
+|---|---|---:|---|
+| all | 全部 | 1.02x / 0.874x | FAIL |
+| 旧 mixed | 仅 convolution,dot | 0.747x / 0.454x | PASS，但 286 nn/s |
+| C1 | layout/view | 0.843x / 0.465x | PASS |
+| C2 | +mul,+add,+softmax | 1.12x / 0.856x | FAIL |
+| C4 | +softmax | 0.843x / 0.465x | 无数值收益 |
+| C5 | +add | 0.533x / 0.263x | PASS |
+| **C6** | **+mul** | **1.15x / 1.38x** | **FAIL，决定性负例** |
+| **C7** | **+add,+softmax** | **0.492x / 0.344x** | **PASS，最终候选** |
+| C10 | +add,+sigmoid | 0.533x / 0.263x | PASS |
+| C11 | +add,+softmax,+sigmoid | 0.492x / 0.344x | 与 C7 等价、无必要 |
+
+图中 RMSNorm 反复出现 `pow -> reduce_mean -> add(epsilon) -> sqrt -> div -> mul`；全局 `mul`
+还覆盖 SiLU/gating、RoPE 和 attention scaling。MIGraphX `truncate_float` 只能按算子类型选中并在
+输入/输出插 convert，不能按 KataGo 节点名 pin FP32。最终 C7 因而选择：
+
+```
+convolution,dot,reshape,transpose,slice,gather,multibroadcast,concat,identity,add,softmax
+```
+
+即 layout/view + 大矩阵算子 + add/softmax 保持连通的 FP16 岛，同时把 `mul,sigmoid,pow,
+reduce_mean,sqrt,div,reduce_sum,reduce_max` 留在 FP32。add 令本网络误差反而下降是融合/舍入边界的
+实测非单调效应，不应推广成“更多 FP16 更正确”；安全性仍由逐网络门保证。
+
+### 正确性：最新网 full + production 两条门均有约 2x 余量
+
+| 配置 / 网络 | 数据集 | 局面数 | 99% / 最差 max | 判定 |
+|---|---|---:|---:|---|
+| all / s11341M | 19 quick | 669 | 1.02x / 0.874x | FAIL |
+| all / s11341M | 19 full | 2247 | 0.969x / 0.993x | PASS，几乎无余量 |
+| **C7 / s11341M** | **19 quick** | **669** | **0.492x / 0.344x** | PASS |
+| **C7 / s11341M** | **19 full** | **2247** | **0.503x / 0.480x** | PASS |
+| **C7 / s11341M** | **rectangle quick** | **231** | **0.526x / 0.265x** | PASS |
+| C7 / s11001M | contribute 19+rectangle | 900 | verbose=false | 两次 `Testing loaded net okay` |
+
+C7 的 s11341M full 与 rectangle 最终测试均重新计算独立 backend FP32 参照；保存/复用 FP32
+输出只用于中间候选筛选，且先用 C1 正常路径复跑验证过逐项一致。真实 local-contribute 两次处理
+1800 candidate rows / 约 1202 batches 后明确通过，无 `using FP32 instead`。
+
+### 性能：保留 98% all 吞吐，追回旧回退的 36–38%
+
+同一 s11341M、19x19、batch10、200 iterations + 30 warmup 的 3x3 Latin-square：
+
+| 配置 | 三次 nn/s | 均值 ± 样本 SD | 相对 all |
+|---|---|---:|---:|
+| all | 406.57 / 395.25 / 402.40 | 401.41 ± 5.73 | 100% |
+| **C7** | 395.79 / 395.21 / 395.01 | **395.34 ± 0.41** | **98.49%** |
+| 旧 mixed | 286.90 / 285.00 / 287.15 | 286.35 ± 1.18 | 71.34% |
+
+另做 C5/C7/C10 3x3 finalist Latin-square：391.82±2.53 / **396.89±1.53** / 395.78±3.70，
+C7 仍最快且波动最小，但只领先 C10 0.28%，不将其解读为结构性大差距。
+
+真实 local-contribute（s11001M、20 training games、rating=0、cap10）修正 reporter 后取得三个
+严格 120.0 秒、完全位于 canary 之后的窗口：392.734 / 392.401 / 392.234，均值
+**392.456 nn/s**、SD 0.255、CV 0.065%。相对历史干净 all 四窗均值 399.875 保留 **98.15%**；
+相对正式旧回退加权 288.290 提升 **36.13%**（后者网络/服务器不同，仅作生产量级对照）。
+
+### 端到端自动回退与采样工具修正
+
+`getPrecisionFallbackConfig()` 已从 `convolution,dot` 改为 C7。用 local server 已有、
+已知 all 会超限的 b10c384 演示网复验完整状态机：
+
+1. `quantizeOps=all` 门失败；
+2. 日志进入 `Trying reduced precision configuration`；
+3. 实际构建完整 C7 列表；
+4. 同一 19+rectangle 门处理 1800 rows / 1201 batches 后通过；
+5. `Testing loaded net okay`，20 个 training game 启动；
+6. forcequit 干净退出，并恢复 local server 为 s11001M enabled、演示网 disabled。
+
+最终链路现为 **all FP16 → C7 → FP32**；C7 若随未来网络漂移超限，仍会安全落到 FP32。
+
+同时修正 `reportPerformanceEvery`：旧实现只由 task-fetch loop 检查，队列占满后 `waitPush` 可阻塞
+整盘，导致明明配置 120 秒却产生 2–20 分钟不等窗口。现在由独立 stop-monitor 每 2 秒轮询，
+并用 mutex 序列化计数；实测队列饱和仍严格每 120.0 秒报告。该改动不进入搜索、batching 或推理
+路径。
+
+完整配置、原始日志、CSV 与自包含 HTML 报告位于
+`benchmark-results/migraphx-precision-sweep-20260904/`。非 19x19 transformer 的原生静态 FP16
+仍默认禁用；本轮结论覆盖 distributed contribute 的 19x19 buffer + rectangle-position 路径，
+不外推到任意 9x9/13x13 静态 FP16 程序。
