@@ -81,7 +81,7 @@ katago_contribute_migraphx_local/
 katago_contribute_migraphx_rocmlir_cache/
 tools/migraphx-contribute-local.cfg
 tools/migraphx-contribute-official.cfg
-benchmark-results/
+/benchmark-results/
 tmpsgf/
 watchgame.txt
 models/
