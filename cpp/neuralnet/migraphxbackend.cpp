@@ -891,15 +891,18 @@ NeuralNet::BatchPolicy NeuralNet::getBatchPolicy(ConfigParser& cfg) {
 }
 
 std::map<string,string> NeuralNet::getPrecisionFallbackConfig(ConfigParser& cfg) {
-  // Offer a middle tier between whole-graph FP16 and full FP32: re-quantize with FP16 limited
-  // to convolution and dot, which keeps the norm/head layers in FP32 and passes the numeric
-  // gates that whole-graph FP16 can drift past as nets train. Only meaningful when the current
-  // config is the default whole-graph quantization; otherwise a retry would recreate whatever
-  // custom scope the user already chose.
+  // Offer a middle tier between whole-graph FP16 and full FP32. Layout operators keep the large
+  // dot/convolution FP16 islands connected, while add and softmax preserve almost all of the
+  // whole-graph throughput. In contrast, the numerically sensitive multiplicative/gating and
+  // normalization path (mul, sigmoid, pow, reduce_mean, sqrt, div, and reductions) stays FP32.
+  // Only meaningful when the current config is the default whole-graph quantization; otherwise
+  // a retry would recreate or unexpectedly replace the custom scope the user already chose.
+  const string fallbackQuantizeOps =
+    "convolution,dot,reshape,transpose,slice,gather,multibroadcast,concat,identity,add,softmax";
   if(cfg.getEnabled("migraphxUseFP16") == enabled_t::False)
     return {};
   if(!cfg.contains("migraphxFP16QuantizeOps"))
-    return {{"migraphxFP16QuantizeOps", "convolution,dot"}};
+    return {{"migraphxFP16QuantizeOps", fallbackQuantizeOps}};
   vector<string> ops;
   for(const string& rawOp: Global::split(cfg.getString("migraphxFP16QuantizeOps"), ',')) {
     string op = Global::trim(rawOp);
@@ -907,7 +910,7 @@ std::map<string,string> NeuralNet::getPrecisionFallbackConfig(ConfigParser& cfg)
       ops.push_back(op);
   }
   if(ops.empty() || Global::concat(ops, ",") == "all")
-    return {{"migraphxFP16QuantizeOps", "convolution,dot"}};
+    return {{"migraphxFP16QuantizeOps", fallbackQuantizeOps}};
   return {};
 }
 
