@@ -891,6 +891,41 @@ NeuralNet::BatchPolicy NeuralNet::getBatchPolicy(ConfigParser& cfg) {
   return useBatchBuckets ? NeuralNet::BatchPolicy::Dynamic : NeuralNet::BatchPolicy::FixedShape;
 }
 
+std::map<string,string> NeuralNet::getPrecisionFallbackConfig(ConfigParser& cfg) {
+  // Offer a middle tier between whole-graph FP16 and full FP32. Layout operators keep the large
+  // dot/convolution FP16 islands connected, while add and softmax preserve almost all of the
+  // whole-graph throughput. In contrast, the numerically sensitive multiplicative/gating and
+  // normalization path (mul, sigmoid, pow, reduce_mean, sqrt, div, and reductions) stays FP32.
+  // Only meaningful when the current config is the default whole-graph quantization; otherwise
+  // a retry would recreate or unexpectedly replace the custom scope the user already chose.
+  const string fallbackQuantizeOps =
+    "convolution,dot,reshape,transpose,slice,gather,multibroadcast,concat,identity,add,softmax";
+  // Match Setup's precedence for the single evaluator used by contribute. The backend-specific
+  // key is optional, so do not call getEnabled on it unconditionally.
+  enabled_t useFP16Mode = enabled_t::Auto;
+  if(cfg.contains("migraphxUseFP16-0"))
+    useFP16Mode = cfg.getEnabled("migraphxUseFP16-0");
+  else if(cfg.contains("useFP16-0"))
+    useFP16Mode = cfg.getEnabled("useFP16-0");
+  else if(cfg.contains("migraphxUseFP16"))
+    useFP16Mode = cfg.getEnabled("migraphxUseFP16");
+  else if(cfg.contains("useFP16"))
+    useFP16Mode = cfg.getEnabled("useFP16");
+  if(useFP16Mode == enabled_t::False)
+    return {};
+  if(!cfg.contains("migraphxFP16QuantizeOps"))
+    return {{"migraphxFP16QuantizeOps", fallbackQuantizeOps}};
+  vector<string> ops;
+  for(const string& rawOp: Global::split(cfg.getString("migraphxFP16QuantizeOps"), ',')) {
+    string op = Global::trim(rawOp);
+    if(!op.empty())
+      ops.push_back(op);
+  }
+  if(ops.empty() || Global::concat(ops, ",") == "all")
+    return {{"migraphxFP16QuantizeOps", fallbackQuantizeOps}};
+  return {};
+}
+
 int NeuralNet::getNumEffectiveDevices(ConfigParser& cfg, const std::vector<int>& gpuIdxByServerThread) {
   (void)cfg;
   std::set<int> distinctDevices(gpuIdxByServerThread.begin(), gpuIdxByServerThread.end());

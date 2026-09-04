@@ -1883,6 +1883,11 @@ NeuralNet::BatchPolicy NeuralNet::getBatchPolicy(ConfigParser& cfg) {
   return NeuralNet::BatchPolicy::Dynamic;
 }
 
+std::map<string,string> NeuralNet::getPrecisionFallbackConfig(ConfigParser& cfg) {
+  (void)cfg;
+  return std::map<string,string>();
+}
+
 int NeuralNet::getNumEffectiveDevices(ConfigParser& cfg, const std::vector<int>& gpuIdxByServerThread) {
   (void)cfg;
   std::set<int> distinctDevices(gpuIdxByServerThread.begin(), gpuIdxByServerThread.end());

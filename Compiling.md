@@ -100,6 +100,7 @@ As also mentioned in the instructions below but repeated here for visibility, if
       * Transformer trunks default to NHWC. MIGraphX may expose the policy output with non-contiguous physical strides after folding the final layout conversion; the backend detects those strides and materializes the expected NCHW result before decoding it.
       * `migraphxBatchBuckets=false` uses only the maximum static batch shape. `migraphxProgramCache=true` persists compiled programs under the KataGo data directory, trading substantial disk space for faster startup.
       * FP16 defaults to whole-graph quantization. `migraphxFP16QuantizeOps` can instead name a comma-separated set of MIGraphX operator types to quantize.
+      * Distributed contribute validates the selected precision and can retry a conservative mixed-precision scope before falling back to FP32.
       * Transformer FP16 is conservatively limited to a 19x19 NN buffer by default. Only set `migraphxAllowFP16ForNon19x19=true` after validating the exact model, board shape, GPU, and MIGraphX build with `testgpuerror`.
 
 ### Note on the MIGraphX backend and protobuf
