@@ -193,7 +193,7 @@ void TestSearchCommon::runBotOnSgf(AsyncBot* bot, const string& sgfStr, const Ru
 NNEvaluator* TestSearchCommon::startNNEval(
   const string& modelFile, Logger& logger, const string& seed, int nnXLen, int nnYLen,
   int defaultSymmetry, bool inputsUseNHWC, bool useNHWC, bool useFP16, bool debugSkipNeuralNet,
-  bool requireExactNNLen
+  bool requireExactNNLen, const ConfigParser* testConfig
 ) {
   vector<int> gpuIdxByServerThread = {0};
   int maxBatchSize = 16;
@@ -201,8 +201,10 @@ NNEvaluator* TestSearchCommon::startNNEval(
   int nnMutexPoolSizePowerOfTwo = 12;
   //bool debugSkipNeuralNet = false;
   const string& modelName = modelFile;
-  const string homeDataDirOverride = "";
-  ConfigParser cfg;
+  ConfigParser cfg = testConfig == nullptr ? ConfigParser() : ConfigParser(*testConfig);
+  const string homeDataDirOverride = cfg.contains("homeDataDir") ? cfg.getString("homeDataDir") : "";
+  if(cfg.contains("nnMaxBatchSize"))
+    maxBatchSize = cfg.getInt("nnMaxBatchSize", 1, 65536);
   //NHWC layout is no longer a generic NNEvaluator option; only the CUDA backend reads it (off cfg).
   //Route the test's useNHWC param into a cudaUseNHWC override so it still drives the CUDA layout.
   cfg.overrideKey("cudaUseNHWC", useNHWC ? "true" : "false");

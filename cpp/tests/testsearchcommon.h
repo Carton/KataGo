@@ -41,7 +41,7 @@ namespace TestSearchCommon {
   NNEvaluator* startNNEval(
     const std::string& modelFile, Logger& logger, const std::string& seed, int nnXLen, int nnYLen,
     int defaultSymmetry, bool inputsUseNHWC, bool useNHWC, bool useFP16, bool debugSkipNeuralNet,
-    bool requireExactNNLen
+    bool requireExactNNLen, const ConfigParser* testConfig = nullptr
   );
 
   void verifyTreePostOrder(Search* search, int onlyRequireAtLeast);

@@ -12,6 +12,7 @@
 #include "../game/boardhistory.h"
 
 class NNEvaluator;
+class ConfigParser;
 
 namespace Tests {
   //testboardbasic.cpp
@@ -64,7 +65,7 @@ namespace Tests {
   void runNNOnTinyBoard(const std::string& modelFile, bool inputsNHWC, bool cudaNHWC, int symmetry, bool useFP16);
   void runNNSymmetries(const std::string& modelFile, bool inputsNHWC, bool cudaNHWC, bool useFP16);
   void runNNOnManyPoses(const std::string& modelFile, bool inputsNHWC, bool cudaNHWC, int symmetry, bool useFP16, const std::string& comparisonFile);
-  void runNNBatchingTest(const std::string& modelFile, bool inputsNHWC, bool cudaNHWC, bool useFP16);
+  void runNNBatchingTest(const std::string& modelFile, bool inputsNHWC, bool cudaNHWC, bool useFP16, const ConfigParser* testConfig = nullptr);
 
   //testtime.cpp
   void runTimeControlsTests();

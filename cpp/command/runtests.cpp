@@ -326,18 +326,20 @@ int MainCmds::runnnonmanyposestest(const vector<string>& args) {
 }
 
 int MainCmds::runnnbatchingtest(const vector<string>& args) {
-  if(args.size() != 5) {
-    cerr << "Must supply exactly four arguments: MODEL_FILE INPUTSNHWC CUDANHWC FP16" << endl;
+  if(args.size() != 5 && args.size() != 6) {
+    cerr << "Must supply: MODEL_FILE INPUTSNHWC CUDANHWC FP16 [CONFIG_FILE]" << endl;
     return 1;
   }
   Board::initHash();
   ScoreValue::initTables();
 
+  ConfigParser testConfig = args.size() == 6 ? ConfigParser(args[5]) : ConfigParser();
   Tests::runNNBatchingTest(
     args[1],
     Global::stringToBool(args[2]),
     Global::stringToBool(args[3]),
-    Global::stringToBool(args[4])
+    Global::stringToBool(args[4]),
+    args.size() == 6 ? &testConfig : nullptr
   );
 
   ScoreValue::freeTables();
@@ -787,4 +789,3 @@ int MainCmds::runconfigtests(const vector<string>& args) {
   Tests::runParseAllConfigsTest();
   return 0;
 }
-
