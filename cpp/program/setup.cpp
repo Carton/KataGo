@@ -41,7 +41,8 @@ NNEvaluator* Setup::initializeNNEvaluator(
   MaxBatchSizeRequest maxBatchSizeRequest,
   bool defaultRequireExactNNLen,
   bool disableFP16,
-  setup_for_t setupFor
+  setup_for_t setupFor,
+  bool deferServerThreads
 ) {
   vector<NNEvaluator*> nnEvals =
     initializeNNEvaluators(
@@ -57,7 +58,8 @@ NNEvaluator* Setup::initializeNNEvaluator(
       maxBatchSizeRequest,
       defaultRequireExactNNLen,
       disableFP16,
-      setupFor
+      setupFor,
+      deferServerThreads
     );
   testAssert(nnEvals.size() == 1);
   return nnEvals[0];
@@ -76,7 +78,8 @@ vector<NNEvaluator*> Setup::initializeNNEvaluators(
   MaxBatchSizeRequest maxBatchSizeRequest,
   bool defaultRequireExactNNLen,
   bool disableFP16,
-  setup_for_t setupFor
+  setup_for_t setupFor,
+  bool deferServerThreads
 ) {
   vector<NNEvaluator*> nnEvals;
   testAssert(nnModelNames.size() == nnModelFiles.size());
@@ -365,8 +368,9 @@ vector<NNEvaluator*> Setup::initializeNNEvaluators(
       cfg
     );
 
-    // benchmarkPureForward drives compute handles itself, without server threads.
-    if(setupFor != SETUP_FOR_BENCHMARKNN)
+    // benchmarkPureForward drives compute handles itself. Other callers may defer
+    // compilation to inspect model metadata before committing to a static shape.
+    if(setupFor != SETUP_FOR_BENCHMARKNN && !deferServerThreads)
       nnEval->spawnServerThreads();
 
     nnEvals.push_back(nnEval);

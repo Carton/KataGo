@@ -901,6 +901,15 @@ int MainCmds::contribute(const vector<string>& args) {
     //inflate the batch size, and the eigen backend's thread count, past anything that gets used.
     const int expectedConcurrentEvals = maxSimultaneousGamesThisNet;
     const bool defaultRequireExactNNLen = false;
+    // Smaller rating shapes have been validated for convnets, but not for every
+    // transformer compiler path. Inspect the parsed model, never its filename,
+    // before selecting the opt-in non-transformer shape. Defer server creation
+    // so a transformer never compiles or executes the unvalidated small shape.
+    ConfigParser ratingCfg(*userCfg);
+    ConfigParser& netCfg = isRatingManager ? ratingCfg : *userCfg;
+    const int ratingBatchSize = userCfg->contains("nnMaxBatchSizeForRatingNonTransformer") ?
+      userCfg->getInt("nnMaxBatchSizeForRatingNonTransformer", 1, 65536) : -1;
+    const bool selectRatingShape = isRatingManager && ratingBatchSize > 0;
 
     //Unlike local self-play, which waits to accumulate a fixed number of rows before writing, distributed selfplay writes
     //training data game by game. So we set a buffer size here large enough to always hold all the rows of a game.
@@ -915,10 +924,29 @@ int MainCmds::contribute(const vector<string>& args) {
     {
       const bool disableFP16 = false;
       nnEval = Setup::initializeNNEvaluator(
-        modelName,modelFile,modelInfo.sha256,*userCfg,logger,rand,expectedConcurrentEvals,
+        modelName,modelFile,modelInfo.sha256,netCfg,logger,rand,expectedConcurrentEvals,
         NNPos::MAX_BOARD_LEN,NNPos::MAX_BOARD_LEN,Setup::MaxBatchSizeRequest::fromConcurrencyStrict(),defaultRequireExactNNLen,disableFP16,
-        Setup::SETUP_FOR_DISTRIBUTED
+        Setup::SETUP_FOR_DISTRIBUTED,selectRatingShape
       );
+      if(selectRatingShape) {
+        if(!nnEval->isNeuralNetLess() && !nnEval->modelHasAnyTransformerBlocks()) {
+          netCfg.overrideKey("nnMaxBatchSize", Global::intToString(ratingBatchSize));
+          if(nnEval->getMaxBatchSize() != ratingBatchSize) {
+            delete nnEval;
+            nnEval = NULL;
+            nnEval = Setup::initializeNNEvaluator(
+              modelName,modelFile,modelInfo.sha256,netCfg,logger,rand,expectedConcurrentEvals,
+              NNPos::MAX_BOARD_LEN,NNPos::MAX_BOARD_LEN,Setup::MaxBatchSizeRequest::fromConcurrencyStrict(),defaultRequireExactNNLen,disableFP16,
+              Setup::SETUP_FOR_DISTRIBUTED,true
+            );
+          }
+          logger.write("Selected non-transformer rating batch " + Global::intToString(nnEval->getMaxBatchSize()) + " for " + modelName);
+        }
+        else {
+          logger.write("Keeping regular batch " + Global::intToString(nnEval->getMaxBatchSize()) + " for transformer or neural-net-less rating model " + modelName);
+        }
+        nnEval->spawnServerThreads();
+      }
       testAssert(!nnEval->isNeuralNetLess() || modelFile == "/dev/null");
       logger.write("Loaded latest neural net " + modelName + " from: " + modelFile);
       logger.write("Neural net evaluator max batch size = " + Global::intToString(nnEval->getMaxBatchSize()));
@@ -930,7 +958,7 @@ int MainCmds::contribute(const vector<string>& args) {
       if(nnEval->isAnyThreadUsingFP16()) {
         const bool disableFP16 = true;
         nnEval32 = Setup::initializeNNEvaluator(
-          modelName,modelFile,modelInfo.sha256,*userCfg,logger,rand,expectedConcurrentEvals,
+          modelName,modelFile,modelInfo.sha256,netCfg,logger,rand,expectedConcurrentEvals,
           NNPos::MAX_BOARD_LEN,NNPos::MAX_BOARD_LEN,Setup::MaxBatchSizeRequest::fromConcurrencyStrict(),defaultRequireExactNNLen,disableFP16,
           Setup::SETUP_FOR_DISTRIBUTED
         );
@@ -979,14 +1007,14 @@ int MainCmds::contribute(const vector<string>& args) {
         //Before dropping all the way to FP32, let the backend retry with a reduced-precision
         //configuration of its own choosing (e.g. a narrower FP16 quantization scope), which may
         //pass the same error checks at a fraction of the FP32 cost.
-        const std::map<string,string> fallbackOverrides = NeuralNet::getPrecisionFallbackConfig(*userCfg);
+        const std::map<string,string> fallbackOverrides = NeuralNet::getPrecisionFallbackConfig(netCfg);
         if(!fallbackOverrides.empty()) {
           // The failed evaluator is no longer useful. Destroy it before constructing the fallback
           // so static-program backends do not temporarily hold three full model variants (failed
           // FP16, FP32 reference, and mixed precision) in device memory at once.
           delete nnEval;
           nnEval = NULL;
-          ConfigParser fallbackCfg(*userCfg);
+          ConfigParser fallbackCfg(netCfg);
           for(const std::pair<const string,string>& entry : fallbackOverrides)
             fallbackCfg.overrideKey(entry.first, entry.second);
           logger.write("Trying reduced precision configuration for model " + modelName + " before falling back to FP32");
