@@ -79,6 +79,16 @@ uint64_t SelfplayManager::getTotalNumRowsProcessed() const {
   return total;
 }
 
+std::vector<SelfplayManager::ModelPerformanceStats> SelfplayManager::getModelPerformanceStats() const {
+  std::lock_guard<std::mutex> lock(managerMutex);
+  std::vector<ModelPerformanceStats> stats;
+  for(const ModelData* model : modelDatas) {
+    const NNEvaluator* nnEval = model->nnEval;
+    stats.push_back({model->modelName, nnEval->numRowsProcessed(), nnEval->numBatchesProcessed(), nnEval->getMaxBatchSize()});
+  }
+  return stats;
+}
+
 
 static void dataWriteLoop(SelfplayManager* manager, SelfplayManager::ModelData* modelData) {
   manager->runDataWriteLoop(modelData);

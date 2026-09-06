@@ -1134,8 +1134,10 @@ int MainCmds::contribute(const vector<string>& args) {
   ClockTimer timer;
   double lastPerformanceTime = timer.getSeconds();
   int64_t lastPerformanceNumMoves = numMovesPlayed.load(std::memory_order_relaxed);
-  int64_t lastPerformanceNumNNEvals = (int64_t)(selfplayManager->getTotalNumRowsProcessed() + ratingManager->getTotalNumRowsProcessed());
+  uint64_t lastPerformanceTrainingEvals = selfplayManager->getTotalNumRowsProcessed();
+  uint64_t lastPerformanceRatingEvals = ratingManager->getTotalNumRowsProcessed();
   std::mutex performanceMutex;
+  std::map<string,SelfplayManager::ModelPerformanceStats> lastModelPerformance;
   auto maybePrintPerformance = [&]() {
     // Task loops normally call this while fetching and queueing work. However, once all game
     // slots and the task queue are full, a task loop can block in waitPush for an entire game.
@@ -1146,11 +1148,14 @@ int MainCmds::contribute(const vector<string>& args) {
     //At most every minute, report performance
     if(now >= lastPerformanceTime + reportPerformanceEvery) {
       int64_t newNumMoves = numMovesPlayed.load(std::memory_order_relaxed);
-      int64_t newNumNNEvals = (int64_t)(selfplayManager->getTotalNumRowsProcessed() + ratingManager->getTotalNumRowsProcessed());
+      uint64_t newTrainingEvals = selfplayManager->getTotalNumRowsProcessed();
+      uint64_t newRatingEvals = ratingManager->getTotalNumRowsProcessed();
 
       double timeDiff = now - lastPerformanceTime;
       double movesDiff = (double)(newNumMoves - lastPerformanceNumMoves);
-      double numNNEvalsDiff = (double)(newNumNNEvals - lastPerformanceNumNNEvals);
+      double trainingEvalsDiff = (double)(newTrainingEvals - lastPerformanceTrainingEvals);
+      double ratingEvalsDiff = (double)(newRatingEvals - lastPerformanceRatingEvals);
+      double numNNEvalsDiff = trainingEvalsDiff + ratingEvalsDiff;
 
       logger.write(
         Global::strprintf(
@@ -1159,9 +1164,34 @@ int MainCmds::contribute(const vector<string>& args) {
         )
       );
 
+      logger.write(Global::strprintf(
+        "Performance by task: training %.3f nn evals/sec, rating %.3f nn evals/sec",
+        trainingEvalsDiff/timeDiff, ratingEvalsDiff/timeDiff
+      ));
       lastPerformanceTime = now;
+      std::map<string,SelfplayManager::ModelPerformanceStats> nextModelPerformance;
+      auto logModelPerformance = [&](SelfplayManager* manager, const string& role) {
+        for(const auto& stats : manager->getModelPerformanceStats()) {
+          const string key = role + ":" + stats.modelName;
+          auto previous = lastModelPerformance.find(key);
+          if(previous != lastModelPerformance.end() && stats.rows >= previous->second.rows && stats.batches >= previous->second.batches) {
+            uint64_t rows = stats.rows - previous->second.rows;
+            uint64_t batches = stats.batches - previous->second.batches;
+            logger.write(Global::strprintf(
+              "Performance by model: %s %s rows=%llu batches=%llu avgBatch=%.3f maxBatch=%d",
+              role.c_str(), stats.modelName.c_str(), (unsigned long long)rows, (unsigned long long)batches,
+              batches > 0 ? (double)rows / batches : 0.0, stats.maxBatchSize
+            ));
+          }
+          nextModelPerformance.emplace(key, stats);
+        }
+      };
+      logModelPerformance(selfplayManager, "training");
+      logModelPerformance(ratingManager, "rating");
+      lastModelPerformance.swap(nextModelPerformance);
       lastPerformanceNumMoves = newNumMoves;
-      lastPerformanceNumNNEvals = newNumNNEvals;
+      lastPerformanceTrainingEvals = newTrainingEvals;
+      lastPerformanceRatingEvals = newRatingEvals;
     }
   };
 

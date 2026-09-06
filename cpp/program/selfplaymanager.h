@@ -42,6 +42,15 @@ class SelfplayManager {
   //NN queries summed across all the models managed by this manager over all time.
   uint64_t getTotalNumRowsProcessed() const;
 
+  struct ModelPerformanceStats {
+    std::string modelName;
+    uint64_t rows;
+    uint64_t batches;
+    int maxBatchSize;
+  };
+  // Snapshot under the manager lock so model retirement cannot invalidate an evaluator.
+  std::vector<ModelPerformanceStats> getModelPerformanceStats() const;
+
   //For all of the below, model names are simply from nnEval->getModelName().
 
   //Models that aren't cleaned up yet are in the order from earliest to latest
