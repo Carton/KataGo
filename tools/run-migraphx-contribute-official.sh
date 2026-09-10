@@ -11,7 +11,7 @@ REPO_ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
 KATAGO_BIN="${KATAGO_BIN:-$REPO_ROOT/cpp/build-migraphx-native-distributed/katago}"
 CONFIG_FILE="${KATAGO_LOCAL_CONFIG:-$REPO_ROOT/tools/migraphx-contribute-official.cfg}"
 BASE_DIR="${KATAGO_CONTRIBUTE_BASE_DIR:-$REPO_ROOT/contrib}"
-MIGRAPHX_ROOT="${KATAGO_MIGRAPHX_ROOT:-/home/user/tmp/katago-migraphx-install-mlir}"
+MIGRAPHX_ROOT="${KATAGO_MIGRAPHX_ROOT:-$REPO_ROOT/cpp/katago-migraphx-install-mlir}"
 ROCM_ROOT="${KATAGO_ROCM_ROOT:-/home/user/devel/projects/katago_1.18.1/rocm-gfx1151-7.14.0}"
 
 if [[ ! -x "$KATAGO_BIN" ]]; then
