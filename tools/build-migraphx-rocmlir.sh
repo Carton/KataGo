@@ -5,8 +5,8 @@ set -euo pipefail
 # ROCm 7.14 bundle. This is intentionally a source build: that bundle has LLVM
 # MLIR but does not include rocMLIR::rockCompiler.
 #
-# Required Ubuntu packages: cmake, ninja-build, git, python3-dev, pybind11-dev,
-# plus the Boost/msgpack prefix used by the pre-existing MIGraphX build.
+# Requires CMake, Ninja, Git, Python development headers, pybind11, SQLite,
+# Boost, and msgpack-cxx. Optional dependency prefixes can be set below.
 # Typical usage:
 #   tools/build-migraphx-rocmlir.sh
 #
@@ -15,7 +15,8 @@ set -euo pipefail
 
 REPO_ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
 ROCM_ROOT="${ROCM_ROOT:-$REPO_ROOT/../katago_1.18.1/rocm-gfx1151-7.14.0}"
-MIGRAPHX_DEPS_PREFIX="${MIGRAPHX_DEPS_PREFIX:-/tmp/katago-migraphx-deps/usr}"
+MIGRAPHX_DEPS_PREFIX="${MIGRAPHX_DEPS_PREFIX-/tmp/katago-migraphx-deps/usr}"
+KATAGO_PROTOBUF_ROOT="${KATAGO_PROTOBUF_ROOT:-}"
 WORK_ROOT="${WORK_ROOT:-/tmp/katago-rocmlir-build}"
 GPU_TARGETS="${GPU_TARGETS:-gfx1151}"
 JOBS="${JOBS:-16}"
@@ -40,32 +41,34 @@ for command in cmake git ninja; do
     exit 2
   fi
 done
-for required in "$ROCM_ROOT/llvm/bin/clang" "$ROCM_ROOT/llvm/bin/clang++" \
-  "$MIGRAPHX_DEPS_PREFIX/include/msgpack" /usr/lib/x86_64-linux-gnu/libsqlite3.so.0; do
+ROCM_LLVM_BIN="$ROCM_ROOT/llvm/bin"
+if [[ ! -x "$ROCM_LLVM_BIN/clang" ]]; then
+  ROCM_LLVM_BIN="$ROCM_ROOT/lib/llvm/bin"
+fi
+for required in "$ROCM_LLVM_BIN/clang" "$ROCM_LLVM_BIN/clang++"; do
   if [[ ! -e "$required" ]]; then
     echo "Required ROCm/dependency path not found: $required" >&2
-    echo "Set ROCM_ROOT or MIGRAPHX_DEPS_PREFIX as appropriate." >&2
+    echo "Set ROCM_ROOT to the extracted ROCm SDK." >&2
     exit 2
   fi
 done
-if ! command -v python3-config >/dev/null || [[ ! -d /usr/lib/cmake/pybind11 ]]; then
-  echo "rocMLIR needs Python development headers and pybind11." >&2
-  echo "On Ubuntu: sudo apt install python3-dev pybind11-dev" >&2
-  exit 2
-fi
+
+MIGRAPHX_PREFIX_PATH="$ROCMLIR_INSTALL${MIGRAPHX_DEPS_PREFIX:+;$MIGRAPHX_DEPS_PREFIX};$ROCM_ROOT"
 
 mkdir -p "$WORK_ROOT"
 if [[ ! -d "$ROCMLIR_SRC/.git" ]]; then
   git clone --depth 1 --branch "$ROCMLIR_BRANCH" https://github.com/ROCm/rocMLIR.git "$ROCMLIR_SRC"
 fi
-git -C "$ROCMLIR_SRC" fetch --depth 1 origin "$ROCMLIR_COMMIT"
+if ! git -C "$ROCMLIR_SRC" cat-file -e "$ROCMLIR_COMMIT^{commit}" 2>/dev/null; then
+  git -C "$ROCMLIR_SRC" fetch --depth 1 origin "$ROCMLIR_COMMIT"
+fi
 git -C "$ROCMLIR_SRC" checkout --detach "$ROCMLIR_COMMIT"
 
 cmake -S "$ROCMLIR_SRC" -B "$ROCMLIR_BUILD" -G Ninja \
   -DCMAKE_BUILD_TYPE=Release \
   -DCMAKE_INSTALL_PREFIX="$ROCMLIR_INSTALL" \
-  -DCMAKE_C_COMPILER="$ROCM_ROOT/llvm/bin/clang" \
-  -DCMAKE_CXX_COMPILER="$ROCM_ROOT/llvm/bin/clang++" \
+  -DCMAKE_C_COMPILER="$ROCM_LLVM_BIN/clang" \
+  -DCMAKE_CXX_COMPILER="$ROCM_LLVM_BIN/clang++" \
   -DROCM_PATH="$ROCM_ROOT" \
   -DCMAKE_PREFIX_PATH="$ROCM_ROOT" \
   -DLLVM_ENABLE_PROJECTS='mlir;lld' \
@@ -95,11 +98,10 @@ fi
 cmake -S "$MIGRAPHX_SRC" -B "$MIGRAPHX_BUILD" -G Ninja \
   -DCMAKE_BUILD_TYPE=Release \
   -DCMAKE_INSTALL_PREFIX="$MIGRAPHX_INSTALL" \
-  -DCMAKE_C_COMPILER="$ROCM_ROOT/llvm/bin/clang" \
-  -DCMAKE_CXX_COMPILER="$ROCM_ROOT/llvm/bin/clang++" \
+  -DCMAKE_C_COMPILER="$ROCM_LLVM_BIN/clang" \
+  -DCMAKE_CXX_COMPILER="$ROCM_LLVM_BIN/clang++" \
   -DROCM_PATH="$ROCM_ROOT" \
-  -DCMAKE_PREFIX_PATH="$ROCMLIR_INSTALL;$MIGRAPHX_DEPS_PREFIX;$ROCM_ROOT" \
-  -DSQLite3_LIBRARY=/usr/lib/x86_64-linux-gnu/libsqlite3.so.0 \
+  -DCMAKE_PREFIX_PATH="$MIGRAPHX_PREFIX_PATH" \
   -DGPU_TARGETS="$GPU_TARGETS" \
   -DMIGRAPHX_ENABLE_GPU=ON \
   -DMIGRAPHX_ENABLE_CPU=OFF \
@@ -124,7 +126,7 @@ if [[ "$BUILD_KATAGO" != 0 ]]; then
       -DUSE_BACKEND=MIGRAPHX \
       -DBUILD_DISTRIBUTED="$distributed" \
       -DROCM_PATH="$MIGRAPHX_INSTALL" \
-      -DCMAKE_PREFIX_PATH="$MIGRAPHX_INSTALL;$ROCM_ROOT" \
+      -DCMAKE_PREFIX_PATH="${KATAGO_PROTOBUF_ROOT:+$KATAGO_PROTOBUF_ROOT;}$MIGRAPHX_INSTALL;$ROCM_ROOT" \
       -DMIGRAPHX_INCLUDE_DIR="$MIGRAPHX_INSTALL/include" \
       -DMIGRAPHX_C_LIBRARY="$MIGRAPHX_INSTALL/lib/libmigraphx_c.so" \
       -DCMAKE_C_COMPILER=/usr/bin/gcc \
