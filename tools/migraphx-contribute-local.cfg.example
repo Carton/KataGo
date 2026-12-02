@@ -8,6 +8,7 @@ password = REPLACE_WITH_LOCAL_SERVER_PASSWORD
 
 # Match the local kata1 test Run and the paused public client workload.
 maxSimultaneousGames = 20
+maxRatingMatches = 0
 numNNServerThreadsPerModel = 1
 
 # MIGraphX safely defaults transformer models to NHWC. It is faster than NCHW
